@@ -1,9 +1,9 @@
-/* global db, saveBook, listBooks, deleteBook, getBook, getBookFile, getProgress, saveProgress,
-   addBookmark, getSetting, setSetting, enforcePersistentStorage, saveBookCover, setBookFavorite,
-   Reader, Quiz, I18N, UI, Display, Backup, ExtLinks, DictCore, Bookmarks,
+/* global db, saveBook, listBooks, deleteBook, getBook, getBookFile, getProgress, saveProgress, saveProgressLS,
+   addBookmark, listBookmarks, removeBookmark, getSetting, setSetting, enforcePersistentStorage, saveBookCover, setBookFavorite,
+   Reader, Quiz, I18N, UI, Display, Backup, ExtLinks, DictCore,
    addWord, listWords, listWordsForBook, deleteWord, updateWordSrs, addLookup, listLookups,
    listLanguages, getLanguage, addLanguage, updateLanguage, deleteLanguage, getDictionaryMeta,
-   lookupWord, lookupEntries, storageEstimate */
+   lookupWord, lookupEntries, storageEstimate, LANGUAGES, languageEnglishName, languageFlag, languageLabel, sortLanguageCodes */
 
 (function () {
   'use strict';
@@ -11,7 +11,6 @@
   // Flashcard fields: id, word property, CSS class, i18n label key
   var FIELDS = [
     { id: 'word',       key: 'foreign',             cls: 'fc-word',    label: 'fieldWord' },
-    { id: 'transcr',    key: 'transcription',       cls: 'fc-ipa',     label: 'fieldTranscription' },
     { id: 'wordTr',     key: 'translation',         cls: 'fc-tr',      label: 'fieldWordTr' },
     { id: 'sentence',   key: 'context',             cls: 'fc-sent',    label: 'fieldSentence' },
     { id: 'sentenceTr', key: 'sentenceTranslation', cls: 'fc-sent-tr', label: 'fieldSentenceTr' }
@@ -19,23 +18,8 @@
   var DEFAULT_FRONT = ['word'];
   var DEFAULT_BACK = ['wordTr', 'sentence', 'sentenceTr'];
 
-  // Study languages offered in the "New language" dialog: [ISO 639-1 code, name]
-  var LANGUAGES = [
-    ['ar', 'Arabic'], ['bg', 'Bulgarian'], ['zh', 'Chinese'], ['hr', 'Croatian'], ['cs', 'Czech'],
-    ['da', 'Danish'], ['nl', 'Dutch'], ['en', 'English'], ['et', 'Estonian'], ['fi', 'Finnish'],
-    ['fr', 'French'], ['de', 'German'], ['el', 'Greek'], ['he', 'Hebrew'], ['hi', 'Hindi'],
-    ['hu', 'Hungarian'], ['id', 'Indonesian'], ['it', 'Italian'], ['ja', 'Japanese'], ['ko', 'Korean'],
-    ['lv', 'Latvian'], ['lt', 'Lithuanian'], ['no', 'Norwegian'], ['fa', 'Persian'], ['pl', 'Polish'],
-    ['pt', 'Portuguese'], ['ro', 'Romanian'], ['ru', 'Russian'], ['sr', 'Serbian'], ['sk', 'Slovak'],
-    ['sl', 'Slovenian'], ['es', 'Spanish'], ['sv', 'Swedish'], ['th', 'Thai'], ['tr', 'Turkish'],
-    ['uk', 'Ukrainian'], ['vi', 'Vietnamese']
-  ];
-
-  // Interface languages in their own script (endonyms)
-  var ENDONYMS = {
-    en: 'English', ru: 'Русский', ar: 'العربية', zh: '中文', fr: 'Français', de: 'Deutsch', hi: 'हिन्दी',
-    it: 'Italiano', ja: '日本語', ko: '한국어', pt: 'Português', es: 'Español', tr: 'Türkçe', vi: 'Tiếng Việt'
-  };
+  // LANGUAGES (single source of truth: code, English name and flag) lives in languages.js and is
+  // shared by every dropdown: interface language, native language, book language and dictionary settings.
 
   // Curated palettes. Gloss colors have a light-theme and a dark-theme variant so they stay readable everywhere.
   var GLOSS_COLORS = [
@@ -61,8 +45,26 @@
     { id: 'gray',   name: 'colGray',   light: 'rgba(158,158,158,.36)', dark: 'rgba(189,189,189,.34)' }
   ];
 
+  // Book font families. Every value is a complete CSS font stack; no network fonts are downloaded.
+  var FONTS = [
+    { id: 'system',   name: 'System',          css: 'system-ui, -apple-system, "Segoe UI", Roboto, sans-serif' },
+    { id: 'serif',    name: 'Serif',           css: 'Georgia, "Times New Roman", "Noto Serif", serif' },
+    { id: 'sans',     name: 'Sans-Serif',      css: '"Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif' },
+    { id: 'georgia',  name: 'Georgia',         css: 'Georgia, "Times New Roman", serif' },
+    { id: 'times',    name: 'Times New Roman', css: '"Times New Roman", Times, serif' },
+    { id: 'palatino', name: 'Palatino',        css: '"Palatino Linotype", Palatino, "Book Antiqua", serif' },
+    { id: 'verdana',  name: 'Verdana',         css: 'Verdana, Geneva, sans-serif' },
+    { id: 'tahoma',   name: 'Tahoma',          css: 'Tahoma, Verdana, sans-serif' },
+    { id: 'trebuchet',name: 'Trebuchet MS',    css: '"Trebuchet MS", "Lucida Grande", sans-serif' },
+    { id: 'courier',  name: 'Courier New',     css: '"Courier New", Courier, monospace' },
+    { id: 'ptserif',  name: 'PT Serif',        css: '"PT Serif", "Noto Serif", Georgia, serif' },
+    { id: 'roboto',   name: 'Roboto',          css: 'Roboto, "Segoe UI", sans-serif' },
+    { id: 'noto',     name: 'Noto Sans',       css: '"Noto Sans", "Segoe UI", sans-serif' }
+  ];
+
   var STEPPERS = {
     glossSize:     { min: 30, max: 100, step: 5, fmt: function (v) { return v + '%'; } },
+    longPressMs:   { min: 200, max: 1500, step: 50, fmt: function (v) { return v + ' ms'; } },
     newPerSession: { min: 0,  max: 200, step: 1, fmt: function (v) { return String(v); } }
   };
 
@@ -73,19 +75,28 @@
     sortKey: 'addedAt',      // 'addedAt' | 'title'
     sortDir: -1,             // -1 = descending (↓), 1 = ascending (↑)
     settings: {
-      theme: 'light', accent: '#1a73e8', fontSize: 18,
+      theme: 'light', accent: '#1a73e8', fontSize: 18, fontFamily: 'system',
       align: 'left', lineHeight: 1.6, readingMode: 'scroll', lang: 'en',
       longPressMs: 500,
       glossOn: true, glossSize: 55, glossColor: 'amber', lookColor: 'blue', vocabColor: 'amber',
       newPerSession: 10, studyLang: '', nativeLang: '',
-      hlVocab: true, hlLook: true, keepAwake: true, keepAlive: false, floatApps: false, immersiveInstall: false
+      tapZone: 'center', tapZoneSize: 30
     },
     openBookId: null,
+    openBookTitle: '',
     lastBookId: null,
     pendingProgress: null,
     saveTimer: null,
+    lastLSKey: null,
+    goTimer: null,
+    progDragging: false,
+    scrollDragging: false,
+    tapHintTimer: null,
+    lastSelClearAt: 0,
+    tocTab: 'contents',
+    tocToken: 0,
+    wakeLock: null,
     currentLangCode: 'en',
-    chrome: false, chromeTimer: null,
     selection: null,
     marks: { vocab: new Map(), looked: new Set() },
     dictBookId: null,
@@ -121,33 +132,33 @@
     bindTabs();
     bindLibrary();
     bindReader();
+    bindReaderPanels();
+    bindTocSheet();
     bindQuiz();
     bindSettings();
     bindWordModal();
     bindLangModal();
     bindDictSheet();
-    bindBookLang();
     bindOffline();
     bindDictionaryView();
     bindSettingsEvents();
     bindDisplaySettings();
     bindBackup();
-    CustomSelect.enhanceAll();                 // themed dropdowns instead of the platform pickers
     bindLifecycle();
+    bindViewport();
     Display.bind();
 
     applyTheme(state.settings.theme);
     applyFontSettings();
 
     var KEYS = [
-      ['theme', 'light'], ['accent', '#1a73e8'], ['fontSize', 18], ['align', 'left'], ['lineHeight', 1.6],
+      ['theme', 'light'], ['accent', '#1a73e8'], ['fontSize', 18], ['fontFamily', 'system'], ['align', 'left'], ['lineHeight', 1.6],
       ['readingMode', 'scroll'], ['lang', 'en'], ['viewMode', 'large'], ['sortKey', 'addedAt'], ['sortDir', -1],
       ['longPressMs', 500], ['cardFront', DEFAULT_FRONT], ['cardBack', DEFAULT_BACK],
       ['wordSortKey', 'createdAt'], ['wordSortDir', -1],
       ['glossOn', true], ['glossSize', 55], ['glossColor', 'amber'], ['lookColor', 'blue'], ['vocabColor', 'amber'],
       ['newPerSession', 10], ['studyLang', ''], ['nativeLang', ''],
-      ['hlVocab', true], ['hlLook', true], ['keepAwake', true], ['keepAlive', false], ['floatApps', false], ['immersiveInstall', false],
-      ['lastOpenBookId', null]
+      ['tapZone', 'center'], ['tapZoneSize', 30]
     ];
 
     Promise.all(KEYS.map(function (k) { return getSetting(k[0], k[1]); })).then(function (arr) {
@@ -156,6 +167,7 @@
       state.settings.theme = s.theme;
       state.settings.accent = s.accent;
       state.settings.fontSize = Number(s.fontSize) || 18;
+      state.settings.fontFamily = fontById(s.fontFamily).id;
       state.settings.align = s.align;
       state.settings.lineHeight = Number(s.lineHeight) || 1.6;
       state.settings.readingMode = s.readingMode;
@@ -167,12 +179,11 @@
       state.settings.lookColor = paletteHas(HILITE_COLORS, s.lookColor) ? s.lookColor : 'blue';
       state.settings.vocabColor = paletteHas(HILITE_COLORS, s.vocabColor) ? s.vocabColor : 'amber';
       state.settings.newPerSession = clampNum(s.newPerSession, 0, 200, 10);
-      ['hlVocab', 'hlLook', 'keepAwake'].forEach(function (k) { state.settings[k] = s[k] !== false; });
-      ['keepAlive', 'floatApps', 'immersiveInstall'].forEach(function (k) { state.settings[k] = s[k] === true; });
-      state.lastOpenBookId = s.lastOpenBookId != null ? Number(s.lastOpenBookId) : null;
       state.settings.studyLang = String(s.studyLang || '');
       state.settings.nativeLang = String(s.nativeLang || '') || state.settings.lang;     // default: the interface language
       if (!s.nativeLang) setSetting('nativeLang', state.settings.nativeLang);
+      state.settings.tapZone = ['center', 'topbot', 'sides'].indexOf(s.tapZone) > -1 ? s.tapZone : 'center';
+      state.settings.tapZoneSize = clampNum(s.tapZoneSize, 10, 60, 30);
       state.viewMode = s.viewMode === 'list' ? 'list' : 'large'; // the old "small" grid no longer exists
       state.sortKey = s.sortKey === 'title' ? 'title' : 'addedAt';
       state.sortDir = Number(s.sortDir) === 1 ? 1 : -1;
@@ -186,12 +197,12 @@
       applyTheme(state.settings.theme);
       applyFontSettings();
       applyMarkStyles();
-      applySystem();
       applyViewMode(state.viewMode);
       renderLangSelect();
       renderNativeSelect();
       renderSettingsControls();
       applyReadingMode();
+      updateTapZoneUI();
       updateSortUI();
       updateWordSortUI();
       renderSides();
@@ -200,10 +211,7 @@
       refreshLibrary();
       refreshWords();
       refreshLanguages();
-      // "Keep alive": if the system closed the app while a book was open, come back to that book at its saved position
-      if (state.settings.keepAlive && state.lastOpenBookId) {
-        getBook(state.lastOpenBookId).then(function (b) { if (b) openReader(b.id); }).catch(function () {});
-      }
+      renderDictManage();
     });
 
     enforcePersistentStorage().then(refreshStorageInfo).catch(function () {});
@@ -255,53 +263,77 @@
   // ===================== LIFECYCLE (reading position is never lost) =====================
   function bindLifecycle() {
     document.addEventListener('visibilitychange', function () {
-      if (document.visibilityState === 'hidden') flushProgress();
+      if (document.visibilityState === 'hidden') {
+        closeAllDDs();            // no dangling dropdowns / pop-ups after switching apps or tabs
+        closeReaderPanels();
+        flushProgress();          // reading position is saved when the app is backgrounded
+      }
     });
-    window.addEventListener('pagehide', flushProgress);
-    document.addEventListener('freeze', flushProgress);        // Chrome freezes a backgrounded page without any further event
+    window.addEventListener('pagehide', function () { closeAllDDs(); flushProgress(); });
+    // Window lost focus (app switch, another tab): close open dropdowns and pop-up panels.
+    // document.hasFocus() stays true while an EPUB iframe has focus, so in-book taps never trigger this.
+    window.addEventListener('blur', function () {
+      setTimeout(function () {
+        if (!document.hasFocus()) { closeAllDDs(); closeReaderPanels(); }
+      }, 250);
+    });
   }
 
-  /** Writes the latest reading position to IndexedDB immediately (cancels the debounce timer). */
+  /** Writes the latest reading position to localStorage (instant) and IndexedDB immediately (cancels the debounce timer). */
   function flushProgress() {
     if (state.saveTimer) { clearTimeout(state.saveTimer); state.saveTimer = null; }
     if (state.openBookId) {
       var snap = Reader.snapshot();                         // exact scroll anchor / CFI right now (null while the book is still loading)
       if (snap) state.pendingProgress = Object.assign({}, state.pendingProgress || {}, snap);
-      if (state.pendingProgress) saveProgress(state.openBookId, state.pendingProgress).catch(function () {});
+      if (state.pendingProgress) {
+        saveProgressLS(state.openBookId, state.pendingProgress, state.openBookTitle);   // synchronous fast path
+        saveProgress(state.openBookId, state.pendingProgress).catch(function () {});
+      }
     }
+  }
+
+  // ===================== VIEWPORT / ORIENTATION RELAYOUT =====================
+  /** Keeps the fixed reader/tab bar sized to the real visible viewport after rotation (no black strip, no dead slider). */
+  function bindViewport() {
+    var apply = function () {
+      var h = (window.visualViewport && window.visualViewport.height) || window.innerHeight || document.documentElement.clientHeight;
+      document.documentElement.style.setProperty('--app-height', Math.round(h) + 'px');
+      updateScrollbar(state.pendingProgress ? state.pendingProgress.percentage : 0);
+    };
+    var relayout = function () {
+      apply();
+      clearTimeout(state.viewportTimer);
+      state.viewportTimer = setTimeout(function () {
+        if (typeof Reader.relayout === 'function') Reader.relayout();
+        updateProgressUI();
+        apply();
+      }, 220);
+    };
+    window.addEventListener('resize', relayout, { passive: true });
+    window.addEventListener('orientationchange', relayout, { passive: true });
+    if (screen.orientation && screen.orientation.addEventListener) screen.orientation.addEventListener('change', relayout);
+    if (window.visualViewport) window.visualViewport.addEventListener('resize', relayout);
+    apply();
   }
 
   // ===================== THEME / FONT =====================
   function applyTheme(t) {
     document.documentElement.setAttribute('data-theme', t);
-    document.querySelectorAll('.chip[data-theme]').forEach(function (b) {
-      b.classList.toggle('chip-active', b.getAttribute('data-theme') === t);
+    document.querySelectorAll('.chip[data-theme], .theme-swatch[data-theme]').forEach(function (b) {
+      var on = b.getAttribute('data-theme') === t;
+      b.classList.toggle('chip-active', on);
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-pressed', String(on));
     });
     applyMarkStyles();
-    updateThemeColor();
   }
 
-  /** Status / navigation bars take the colour of the page (never the icon colour), so they follow light / dark / sepia / AMOLED. */
-  function updateThemeColor() {
-    var bg = (getComputedStyle(document.documentElement).getPropertyValue('--bg') || '').trim() || '#ffffff';
-    document.querySelectorAll('meta[name="theme-color"]').forEach(function (m) { m.setAttribute('content', bg); });
-  }
-
-  /** Wake lock, background lock, floating external windows, launch mode of the installed app. */
-  function applySystem() {
-    var st = state.settings;
-    Power.configure({ keepAwake: st.keepAwake, keepAlive: st.keepAlive });
-    ExtLinks.setFloating(st.floatApps);
-    var ml = $('manifestLink'); if (ml) ml.setAttribute('href', st.immersiveInstall ? 'manifest-fullscreen.json' : 'manifest.json');
-    var ps = Power.status(), hint = [];
-    if (!ps.wakeSupported) hint.push(I18N.t('noWakeLock'));
-    if (!ps.locksSupported) hint.push(I18N.t('noWebLocks'));
-    var h = $('powerHint'); if (h) h.textContent = hint.join(' ');
-  }
   function applyFontSettings() {
+    var font = fontById(state.settings.fontFamily);
     document.documentElement.style.setProperty('--font-size', state.settings.fontSize + 'px');
     document.documentElement.style.setProperty('--line-height', state.settings.lineHeight);
     document.documentElement.style.setProperty('--text-align', state.settings.align);
+    document.documentElement.style.setProperty('--font-family', font.css);
     var fsVal = document.getElementById('fsVal');
     if (fsVal) fsVal.textContent = state.settings.fontSize;
     var al = document.getElementById('setAlign');
@@ -310,12 +342,104 @@
     if (lh) lh.value = state.settings.lineHeight;
     var lhVal = document.getElementById('lhVal');
     if (lhVal) lhVal.textContent = Number(state.settings.lineHeight).toFixed(1);
-    var lp = document.getElementById('setLongPress');
-    if (lp) lp.value = state.settings.longPressMs;
-    var lpVal = document.getElementById('lpVal');
-    if (lpVal) lpVal.textContent = state.settings.longPressMs;
+
+    // Синхронизация шрифта в главных настройках (#fontFamilySet) и на кнопке панели (#spFontCur)
+    var fontSet = document.getElementById('fontFamilySet');
+    if (fontSet) {
+      fontSet.value = font.id;
+      fontSet.style.fontFamily = font.css;
+    }
+    var spFontCur = $('spFontCur');
+    if (spFontCur) {
+      spFontCur.textContent = font.name;
+      spFontCur.style.fontFamily = font.css;
+    }
+    document.querySelectorAll('#spFontMenu .dd-item').forEach(function (b) {
+      var on = b.getAttribute('data-font') === font.id;
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-checked', String(on));
+    });
+
+    // Синхронизация выпадающего списка выравнивания (#spAlignBtn / #spAlignMenu)
+    var alMenu = $('spAlignMenu'), alIco = $('spAlignIco');
+    if (alMenu) {
+      alMenu.querySelectorAll('.dd-item[data-align]').forEach(function (b) {
+        var on = b.getAttribute('data-align') === state.settings.align;
+        b.classList.toggle('active', on);
+        b.setAttribute('aria-checked', String(on));
+        if (on && alIco) {
+          var svg = b.querySelector('svg');
+          if (svg) alIco.innerHTML = svg.outerHTML;
+        }
+      });
+    }
+
+    updateFontOptions();
+    updateTypeSummary();
     Reader.updateStyles();
   }
+
+  function fontById(id) {
+    for (var i = 0; i < FONTS.length; i++) if (FONTS[i].id === id) return FONTS[i];
+    return FONTS[0];
+  }
+
+  /** Fills the Settings font <select> and the custom #spFontMenu dropdown with live font previews. */
+  function updateFontOptions() {
+    var curFont = fontById(state.settings.fontFamily);
+    var sel = document.getElementById('fontFamilySet');
+    if (sel) {
+      if (sel.options.length !== FONTS.length) {
+        sel.textContent = '';
+        FONTS.forEach(function (f) {
+          var o = document.createElement('option');
+          o.value = f.id;
+          o.textContent = f.name;
+          o.style.fontFamily = f.css;
+          sel.appendChild(o);
+        });
+      }
+      sel.value = curFont.id;
+      sel.style.fontFamily = curFont.css;
+    }
+
+    var menu = $('spFontMenu');
+    if (menu) {
+      if (menu.children.length !== FONTS.length) {
+        menu.textContent = '';
+        FONTS.forEach(function (f) {
+          var b = document.createElement('button');
+          b.type = 'button';
+          b.className = 'dd-item';
+          b.setAttribute('role', 'menuitemradio');
+          b.setAttribute('data-font', f.id);
+          b.textContent = f.name;
+          b.style.fontFamily = f.css; // каждый пункт списка отображается своим шрифтом
+          b.addEventListener('click', function () {
+            state.settings.fontFamily = f.id;
+            setSetting('fontFamily', f.id);
+            applyFontSettings();
+            closeAllDDs();
+          });
+          menu.appendChild(b);
+        });
+      }
+      menu.querySelectorAll('.dd-item').forEach(function (b) {
+        var on = b.getAttribute('data-font') === curFont.id;
+        b.classList.toggle('active', on);
+        b.setAttribute('aria-checked', String(on));
+      });
+    }
+  }
+
+  function updateTypeSummary() {
+    var el = document.getElementById('typeSummary');
+    if (!el) return;
+    var alignLabel = { left: 'alignLeft', justify: 'alignJustify', center: 'alignCenter', right: 'alignRight' }[state.settings.align] || 'alignLeft';
+    el.textContent = state.settings.fontSize + ' pt · ' + I18N.t(alignLabel) + ' · ' +
+      Number(state.settings.lineHeight).toFixed(1) + 'x · ' + fontById(state.settings.fontFamily).name;
+  }
+
 
   // ===================== TABS =====================
   function bindTabs() {
@@ -337,10 +461,8 @@
       b.classList.toggle('active', b.getAttribute('data-tab') === name);
     });
     document.body.setAttribute('data-active-tab', name);
-    if (name === 'read' && state.openBookId) Display.enterReader(false); else Display.leaveReader();
-    updateImmersive();
-    Power.setReading(name === 'read' && !!state.openBookId);
-    if (name !== 'read') { Reader.clearSelection(); closeDictSheet(); }
+    if (name === 'read' && state.openBookId) { Display.enterReader(); updateProgressUI(); } else Display.leaveReader();
+    if (name !== 'read') { Reader.clearSelection(); closeDictSheet(); closeTocSheet(); closeReaderPanels(); }
     if (name !== 'quiz') { var bm = $('bookMenu'); if (bm) bm.hidden = true; }
     if (name === 'library') refreshLibrary();
     if (name === 'quiz') refreshWords();
@@ -362,7 +484,7 @@
 
     if (fileInput) fileInput.addEventListener('change', function (e) {
       var files = Array.prototype.slice.call(e.target.files || []);
-      var ok = files.filter(function (f) { return ['pdf', 'epub', 'fb2', 'txt'].indexOf(f.name.split('.').pop().toLowerCase()) > -1; });
+      var ok = files.filter(function (f) { return ['pdf', 'epub', 'fb2', 'txt', 'docx', 'md', 'markdown'].indexOf(f.name.split('.').pop().toLowerCase()) > -1; });
       e.target.value = '';
       if (!files.length) return;
       if (!ok.length) { UI.toast(I18N.t('unsupportedFile'), 'warn'); return; }
@@ -515,10 +637,16 @@
     var back = $('backBtn'), pop = $('selPopup');
 
     if (back) back.addEventListener('click', closeReader);
-    var qb = $('qbarBtn'); if (qb) qb.addEventListener('click', function () { setQbar($('qbarPanel').hidden); });
     if ($('errBackBtn')) $('errBackBtn').addEventListener('click', closeReader);
     if ($('retryBtn')) $('retryBtn').addEventListener('click', function () { if (state.openBookId) openReader(state.openBookId); });
-    Bookmarks.init({ bookId: function () { return state.openBookId; }, pending: function () { return state.pendingProgress; } });
+    // Display / zoom settings panel: opens ONLY from this top-bar button, never from the reading area
+    var stBtn = $('rsettingsBtn');
+    if (stBtn) stBtn.addEventListener('click', toggleSettings);
+    // Contents / bookmarks bottom sheet
+    var ctBtn = $('contentsBtn');
+    if (ctBtn) ctBtn.addEventListener('click', openTocSheet);
+    // Add a bookmark at the current position
+    if ($('bmBtn')) $('bmBtn').addEventListener('click', addBookmarkNow);
 
     /** Places the popup above the selection (flips below when there is no room) and clamps it inside the viewport. */
     function place(r) {
@@ -533,15 +661,14 @@
     }
 
     // Reader -> UI: one popup, repositioned on every new selection, hidden on every clear
-    Reader.onSelection(function (info) { state.selection = info; place(info.rect); });
-    Reader.onClear(function () { pop.hidden = true; });
-    // ReadEra style: bars are hidden while reading; tapping the very top / bottom edge brings them back,
-    // tapping the middle of the page hides them again.
+    Reader.onSelection(function (info) { state.selection = info; hideTapHint(); place(info.rect); });
+    Reader.onClear(function () { pop.hidden = true; state.lastSelClearAt = Date.now(); });
+    // A tap on the configured active tap zone toggles the reading-progress panel (nothing else opens panels).
     Reader.onBlankTap(function (pt) {
-      if (!$('qbarPanel').hidden) { setQbar(false); return; }   // first tap just collapses the display bar
-      var zone = Reader.EDGE;
-      if (pt && (pt.y <= zone || pt.y >= window.innerHeight - zone)) setChrome(true);
-      else if (state.chrome) setChrome(false);
+      hideTapHint();
+      if (Date.now() - (state.lastSelClearAt || 0) < 450) return;      // this tap only dismissed a selection
+      if (inTapZone(pt)) { toggleProgress(); return; }
+      if ($('bottomProg').classList.contains('open') || $('settingsPop').classList.contains('open')) closeReaderPanels();
     });
 
     if (pop) {
@@ -556,11 +683,16 @@
     }
     // Outside press (toolbar, nav, anywhere but the reader body / popup) and Esc / resize dismiss the popup
     document.addEventListener('pointerdown', function (e) {
-      if (!pop || pop.hidden || pop.contains(e.target) || e.target.closest('#rbody, .sel-handle')) return;     // the selection handles belong to the selection
+      if (!pop || pop.hidden || pop.contains(e.target) || e.target.closest('#rbody')) return;
       Reader.clearSelection();
     }, true);
-    document.addEventListener('keydown', function (e) { if (e.key === 'Escape') Reader.clearSelection(); });
+    document.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape') { Reader.clearSelection(); closeTocSheet(); closeAllDDs(); }
+    });
     window.addEventListener('resize', function () { Reader.clearSelection(); });
+    // The first touch on the book dismisses the tap-zone hint immediately (its fade timer is cleared with clearTimeout)
+    var stage = $('bookStage');
+    if (stage) stage.addEventListener('pointerdown', hideTapHint, { passive: true });
   }
 
   /** Copies text to the clipboard (Clipboard API with a textarea fallback). */
@@ -590,7 +722,7 @@
     Reader.refreshMarks();
   }
 
-  function languageEnglishName(code) { return languageName(code); }
+  function languageName(code) { return languageEnglishName(code); }   // names come from languages.js
 
   /** Opens an external dictionary / translator (native app or web, see extlinks.js) for the selection. */
   function openExternal(kind, sel) {
@@ -600,19 +732,14 @@
       return;
     }
     trackLookup(sel);
-    flushProgress();                                      // leaving the app for a translator: the reading position is saved first
-    Promise.all([getLanguage(lang), listLanguages()]).then(function (r) {
-      var cfgOf = function (l) { return l && (kind === 'dict' ? (l.extDict || l.externalDict) : (l.extTrans || l.externalTranslator)); };
-      var has = function (c) { return c && (typeof c === 'string' ? c : c.preset); };
-      var cfg = cfgOf(r[0]);
-      // the book's language has no app/service of its own: use the one chosen for any other language (source/target still come from the book)
-      if (!has(cfg)) { var other = r[1].filter(function (l) { return has(cfgOf(l)); })[0]; cfg = cfgOf(other); }
+    getLanguage(lang).then(function (l) {
+      var cfg = langCfgForKind(l, kind);
       var r = ExtLinks.build(kind === 'dict' ? 'dict' : 'translator', cfg, {
         word: sel.text, from: lang, to: to, nameOf: languageEnglishName
       });
       if (r.error === 'unsupported') { UI.toast(I18N.t('platformUnsupported'), 'warn'); return; }
       if (r.error) { UI.toast(I18N.t('notConfigured'), 'warn'); return; }
-      ExtLinks.open(r.url, r.fallback);
+      ExtLinks.open(r.url);
     });
   }
 
@@ -642,7 +769,7 @@
       var sh = state.sheet; if (!sh) return;
       closeDictSheet();
       // the "New word" form opens with the translation already filled in from the dictionary entry
-      openWordModal(sh.text, sh.context, state.openBookId, { translation: sh.gloss || '', transcription: sh.ipa || '', example: sh.example || '' });
+      openWordModal(sh.text, sh.context, state.openBookId, { translation: sh.gloss || '-' });
     });
     document.addEventListener('keydown', function (e) { if (e.key === 'Escape' && !sheet.hidden) closeDictSheet(); });
     // swipe the grab handle / header down to dismiss
@@ -673,7 +800,7 @@
     $('dsBody').textContent = '…';
     $('dictSheet').hidden = false;
     var panel = $('dsPanel'); panel.style.transform = '';
-    Promise.all([lookupEntries(lang, sel.text, nativeCode()), getDictionaryMeta(lang)]).then(function (r) {
+    Promise.all([lookupEntries(lang, sel.text), getDictionaryMeta(lang)]).then(function (r) {
       if (!state.sheet || state.sheet.token !== token) return;        // closed / replaced meanwhile
       var res = r[0], body = $('dsBody'); body.textContent = '';
       if (!res) {
@@ -681,13 +808,9 @@
         m.textContent = r[1] ? I18N.t('notFoundDict') : I18N.t('noDictionary');
         body.appendChild(m); return;
       }
-      var first = res.entries.filter(function (e) { return e[1]; })[0];
-      var ex = res.entries.filter(function (e) { return e[3]; })[0];
-      // two separate pieces of data: the translation and the transcription (each goes into its own field of "New word")
       state.sheet.gloss = DictCore.shortGloss(res.entries);
-      state.sheet.ipa = first ? first[1] : '';
-      state.sheet.example = ex ? ex[3] : '';
-      $('dsIpa').textContent = state.sheet.ipa;
+      var first = res.entries.filter(function (e) { return e[1]; })[0];
+      $('dsIpa').textContent = first ? first[1] : '';
       res.entries.forEach(function (e, i) {
         var blk = document.createElement('div'); blk.className = 'ds-entry';
         if (res.entries.length > 1 || DictCore.norm(e[0]).key !== DictCore.norm(sel.text).key) {
@@ -698,7 +821,6 @@
           if (!line.trim()) return;
           var d = document.createElement('div'); d.className = 'ds-def'; d.textContent = line; blk.appendChild(d);
         });
-        if (e[3]) { var xs = document.createElement('div'); xs.className = 'ds-example'; xs.textContent = e[3]; blk.appendChild(xs); }
         body.appendChild(blk);
       });
     }).catch(function (err) {
@@ -731,19 +853,23 @@
   function setReaderState(st, msg) {
     $('readerLoading').hidden = st !== 'loading';
     $('readerError').hidden = st !== 'error';
-    if (st === 'error') { $('readerErrorMsg').textContent = msg || ''; state.chrome = true; updateImmersive(); }
+    if (st === 'error') $('readerErrorMsg').textContent = msg || '';
   }
 
   function openReader(bookId) {
     var id = Number(bookId);
     state.openBookId = id;
-    state.lastBookId = id; state.lastOpenBookId = id; setSetting('lastOpenBookId', id);
+    state.lastBookId = id;
     state.pendingProgress = null;
+    state.lastLSKey = null;
+    state.openBookTitle = '';
     $('noOpenBook').hidden = true;
     $('readerRoot').hidden = false;
-    state.chrome = false; clearTimeout(state.chromeTimer);
+    var rbar = $('rscroll'); if (rbar) rbar.hidden = false;
+    closeReaderPanels();
+    hideTapHint();
+    resetProgressUI();
     showTab('read');
-    Display.enterReader(true);                       // a book was opened by a tap: (re-)apply the saved fullscreen + orientation
     setReaderState('loading');
 
     var engineTimeout = new Promise(function (_, rej) {
@@ -753,23 +879,22 @@
     });
 
     var opening = loadMarks(id).catch(function () {}).then(function () {
-      return Reader.open(id, function (p) {
-        state.pendingProgress = Object.assign({}, state.pendingProgress || {}, p);
-        var prog = $('rprog');
-        if (prog) prog.style.width = Math.round((state.pendingProgress.percentage || 0) * 100) + '%';
-        if (state.saveTimer) clearTimeout(state.saveTimer);
-        state.saveTimer = setTimeout(function () {
-          state.saveTimer = null;
-          saveProgress(state.openBookId, state.pendingProgress).catch(function () {});
-        }, 400);
-      }, function (book) {
+      return Reader.open(id, onReaderProgress, function (book) {
+        state.openBookTitle = book.title || '';
         $('rtitle').textContent = book.title;
+        if ('wakeLock' in navigator) {
+          navigator.wakeLock.request('screen').then(function (l) { state.wakeLock = l; }).catch(function () {});
+        }
         applyBookLang(book);
       });
     });
 
     Promise.race([opening, engineTimeout]).then(function () {
-      if (state.openBookId === id) setReaderState('ok');
+      if (state.openBookId === id) {
+        setReaderState('ok');
+        updateProgressUI();                       // sync the slider with the restored page
+        showTapHint();                           // brief highlight of the active tap zone
+      }
     }).catch(function (err) {
       console.error('[reader]', err);
       if (state.openBookId !== id) return;
@@ -778,50 +903,528 @@
     });
   }
 
+  /** Progress callback from the reader: updates the slider + counter, saves to localStorage on every page turn. */
+  function onReaderProgress(p) {
+    state.pendingProgress = Object.assign({}, state.pendingProgress || {}, p);
+    updateProgressUI();
+    updateScrollbar(p && p.percentage);
+    // localStorage (keyed by book ID, title kept in the record) on every page turn — synchronous, survives a hard kill.
+    // PDF positions also carry `frac` (position inside the page), so scrolling within one page is persisted too.
+    var key = p.location != null
+      ? 'p' + p.location + 'q' + Math.round((Number(p.frac) || 0) * 20)
+      : (p.tp != null ? 'p' + p.tp : 'pc' + Math.round((p.percentage || 0) * 200));
+    if (state.openBookId && key !== state.lastLSKey) {
+      state.lastLSKey = key;
+      saveProgressLS(state.openBookId, state.pendingProgress, state.openBookTitle);
+    }
+    if (state.saveTimer) clearTimeout(state.saveTimer);
+    state.saveTimer = setTimeout(function () {
+      state.saveTimer = null;
+      if (state.openBookId) saveProgress(state.openBookId, state.pendingProgress).catch(function () {});
+    }, 400);
+  }
+
   function closeReader() {
-    flushProgress();
+    flushProgress();                             // Back button: save before closing
+    hideTapHint();
     Reader.close();
     setReaderState('ok');
-    setQbar(false);
+    closeReaderPanels();
     closeDictSheet();
+    closeTocSheet();
     state.openBookId = null;
+    state.openBookTitle = null;
     state.pendingProgress = null;
-    updateImmersive();
+    state.lastLSKey = null;
+    resetProgressUI();
+    var rbar = $('rscroll'); if (rbar) rbar.hidden = true;
     document.getElementById('readerRoot').hidden = true;
     document.getElementById('noOpenBook').hidden = false;
-    Power.setReading(false);
-    state.lastOpenBookId = null; setSetting('lastOpenBookId', null);      // closed on purpose: do not restore it
+    if (state.wakeLock) { try { state.wakeLock.release(); } catch (e) {} state.wakeLock = null; }
     Display.leaveReader();
     refreshLibrary();
   }
 
-  // ===================== READER CHROME (auto-hide) =====================
-  function updateImmersive() {
-    var on = document.body.getAttribute('data-active-tab') === 'read' && !!state.openBookId && !state.chrome;
-    document.body.classList.toggle('reader-immersive', on);
+  // ===================== READER PANELS: settings-pop & bottom-progress =====================
+  /** Display / zoom settings panel. Opens only from the top-bar button; mutually exclusive with the progress panel. */
+  function toggleSettings() {
+    var sp = $('settingsPop'); if (!sp) return;
+    var isOpening = !sp.classList.contains('open');
+    sp.classList.toggle('open', isOpening);
+    if (isOpening) { var bp = $('bottomProg'); if (bp) bp.classList.remove('open'); }
+    else closeAllDDs();                                 // force-close all nested dropdowns when the panel closes
+    var b = $('rsettingsBtn'); if (b) b.setAttribute('aria-expanded', String(isOpening));
   }
 
-  /** Shows / hides the top bar and the tab bar. Shown bars hide again by themselves after 5 s (unless the display bar is open). */
-  function setChrome(visible) {
-    state.chrome = !!visible;
-    clearTimeout(state.chromeTimer);
-    updateImmersive();
-    if (visible && $('qbarPanel').hidden) {
-      state.chromeTimer = setTimeout(function () {
-        if (!$('qbarPanel').hidden) return;
-        state.chrome = false; updateImmersive();
-      }, 5000);
+  /** Reading-progress panel. Toggled only by the active tap zone; mutually exclusive with the settings panel. */
+  function toggleProgress() {
+    var bp = $('bottomProg'); if (!bp) return;
+    var isOpening = !bp.classList.contains('open');
+    bp.classList.toggle('open', isOpening);
+    if (isOpening) {
+      var sp = $('settingsPop'); if (sp) sp.classList.remove('open');
+      var b = $('rsettingsBtn'); if (b) b.setAttribute('aria-expanded', 'false');
+      updateProgressUI();
+    } else closeAllDDs();
+  }
+
+  function closeReaderPanels() {
+    var sp = $('settingsPop'), bp = $('bottomProg');
+    if (sp && sp.classList.contains('open')) sp.classList.remove('open');
+    if (bp && bp.classList.contains('open')) bp.classList.remove('open');
+    var b = $('rsettingsBtn'); if (b) b.setAttribute('aria-expanded', 'false');
+    closeAllDDs();
+  }
+
+  // ---- Custom dropdowns (upward-opening, shared by both panels) ----
+  function toggleDD(e, id) {
+    var m = $(id); if (!m) return;
+    if (e) { e.stopPropagation(); e.preventDefault(); }
+    var wasOpen = m.classList.contains('open');
+    closeAllDDs();
+    if (!wasOpen) {
+      m.classList.add('open');
+      var btn = m.closest('.dd-wrap') && m.closest('.dd-wrap').querySelector('[aria-haspopup]');
+      if (btn) btn.setAttribute('aria-expanded', 'true');
     }
   }
 
-  /** Collapsible display bar (ReadEra-style): opened from the toolbar button; sits above the tab bar. */
-  function setQbar(open) {
-    var panel = $('qbarPanel'); if (!panel) return;
-    panel.hidden = !open;
-    $('qbar').setAttribute('data-open', String(!!open));
-    var b = $('qbarBtn'); if (b) b.setAttribute('aria-expanded', String(!!open));
-    if (open) { state.chrome = true; clearTimeout(state.chromeTimer); updateImmersive(); }
-    else setChrome(true);
+  function closeAllDDs() {
+    document.querySelectorAll('.dd-menu.open').forEach(function (m) {
+      m.classList.remove('open');
+      var btn = m.closest('.dd-wrap') && m.closest('.dd-wrap').querySelector('[aria-haspopup]');
+      if (btn) btn.setAttribute('aria-expanded', 'false');
+    });
+    document.querySelectorAll('.colorsel-list').forEach(function (l) {
+      if (!l.hidden) { l.hidden = true; var cb = l.parentElement.querySelector('.colorsel-btn'); if (cb) cb.setAttribute('aria-expanded', 'false'); }
+    });
+  }
+
+  // ---- Orientation: 4 exact screen-orientation locks, one state shared by the reader panel and Settings ----
+  var ORIENT_OPTS = [
+    { v: '0',   rot: 0,    label: 'orientPortrait' },
+    { v: '90',  rot: -90,  label: 'orientLandscape' },
+    { v: '180', rot: -180, label: 'orientPortraitRev' },
+    { v: '270', rot: -270, label: 'orientLandscapeRev' }
+  ];
+  /* Toggle icon (shown on the button that opens the orientation menu). */
+  var ORIENT_TOGGLE_SVG = '<svg class="o-ico" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<g transform="rotate(-35 12 12)">' +
+    '<rect x="8.5" y="6" width="7" height="12" rx="1.5" />' +
+    '<line x1="10.5" y1="15.5" x2="13.5" y2="15.5" />' +
+    '</g>' +
+    '<path d="M17.5 4.5A8.5 8.5 0 0 0 6.5 4.5" />' +
+    '<polyline points="6.5 2 6.5 4.8 9.3 4.8" />' +
+    '<path d="M6.5 19.5A8.5 8.5 0 0 0 17.5 19.5" />' +
+    '<polyline points="17.5 22 17.5 19.2 14.7 19.2" />' +
+    '</svg>';
+  /* Base phone icon for the 4 orientation options. Rotated CCW by CSS: 0=buttons bottom, -90=right, -180=top, -270=left. */
+  var ORIENT_PHONE_SVG = '<svg class="o-ico" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<rect x="6" y="2" width="12" height="20" rx="2.5" />' +
+    '<line x1="10.5" y1="5" x2="13.5" y2="5" />' +
+    '<line x1="9" y1="19" x2="15" y2="19" stroke-width="2.5" />' +
+    '</svg>';
+  function orientIcon(rot) {
+    var d = Math.abs(Number(rot) || 0); if (d !== 90 && d !== 180 && d !== 270) d = 0;
+    // One base SVG; the four directions are pure CSS rotations (counter-clockwise): 0/90/180/270.
+    return '<span class="o-ico-wrap o-rot-' + d + '">' + ORIENT_PHONE_SVG + '</span>';
+  }
+  function orientToggleIcon() {
+    return '<span class="o-ico-wrap">' + ORIENT_TOGGLE_SVG + '</span>';
+  }
+  function orientOpt(v) {
+    for (var i = 0; i < ORIENT_OPTS.length; i++) if (ORIENT_OPTS[i].v === String(v)) return ORIENT_OPTS[i];
+    return null;
+  }
+  function buildOrientMenu(menu) {
+    if (!menu) return;
+    menu.textContent = '';
+    menu.classList.add('o-menu');
+    ORIENT_OPTS.forEach(function (o) {
+      var b = document.createElement('button');
+      b.type = 'button'; b.className = 'dd-item o-opt'; b.setAttribute('role', 'menuitemradio');
+      b.setAttribute('data-orient', o.v);
+      b.setAttribute('aria-label', I18N.t(o.label)); b.title = I18N.t(o.label);
+      b.innerHTML = orientIcon(o.rot);
+      b.addEventListener('click', function () { setOrient(o.v); });
+      menu.appendChild(b);
+    });
+  }
+  /** Fills every icon-only orientation button (Settings sub-view) with the shared rotated base SVG. */
+  function fillOrientButtons() {
+    document.querySelectorAll('.o-opt[data-disp-orient]').forEach(function (b) {
+      var o = orientOpt(b.getAttribute('data-disp-orient'));
+      if (o) b.innerHTML = orientIcon(o.rot);
+    });
+  }
+  function setOrient(v) {
+    Display.set({ orientation: v });
+    updateOrientUI();
+    closeAllDDs();
+  }
+  /** Keeps both reader menus, both chip icons and the Settings-tab buttons consistent. */
+  function updateOrientUI() {
+    var cur = String(Display.get().orientation), o = orientOpt(cur);
+    document.querySelectorAll('.dd-menu .o-opt[data-orient], .o-opt[data-disp-orient]').forEach(function (b) {
+      var v = b.getAttribute('data-orient') || b.getAttribute('data-disp-orient');
+      b.classList.toggle('active', v === cur);
+      b.setAttribute('aria-pressed', String(v === cur));
+    });
+    fillOrientButtons();
+    ['oIcoSet', 'oIcoBot'].forEach(function (id) {
+      var el = $(id); if (el) el.innerHTML = orientToggleIcon();
+    });
+    var oz = $('orientSummary');
+    if (oz) {
+      var label = o ? I18N.t(o.label) : I18N.t('orientation');
+      oz.textContent = label + ' • ' + Math.round(Display.get().bookZoom * 100) + '%';
+    }
+  }
+
+  // ---- Progress slider + page counter (synced on every page change and on reopening a book) ----
+  function updateProgressUI() {
+    if (!state.openBookId || document.body.getAttribute('data-active-tab') !== 'read') return;
+    var slider = $('progRange'), counter = $('pageCounter');
+    if (!slider || !counter) return;
+    var info = Reader.pageInfo();
+    if (!info) return;
+    if (!state.progDragging) {
+      slider.max = info.total;
+      slider.value = info.current;
+    }
+    counter.textContent = info.percent ? Math.round((info.pct || 0) * 100) + '%' : info.current + ' / ' + info.total;
+    updateScrollbar(info.pct);
+  }
+
+  /** Custom right-hand scrollbar: always shows the position in the WHOLE document, not just the rendered pages. */
+  function updateScrollbar(pct) {
+    var bar = $('rscroll'), th = $('rscrollThumb');
+    if (!bar || !th || bar.hidden) return;
+    var p = Math.min(1, Math.max(0, Number(pct) || 0));
+    var h = Math.max(8, Math.round(bar.clientHeight * 0.16));
+    var y = Math.round((bar.clientHeight - h) * p);
+    th.style.height = h + 'px';
+    th.style.transform = 'translateY(' + y + 'px)';
+  }
+
+  function bindRightScrollbar() {
+    var bar = $('rscroll'), th = $('rscrollThumb');
+    if (!bar || !th) return;
+    var drag = false, pointerId = null;
+    var seek = function (e) {
+      var r = bar.getBoundingClientRect();
+      var p = Math.min(1, Math.max(0, (e.clientY - r.top) / Math.max(1, r.height)));
+      updateScrollbar(p);
+      if (state.openBookId) Reader.goToProgress({ percentage: p });
+    };
+    var stop = function (e) {
+      if (pointerId != null && e && e.pointerId != null && e.pointerId !== pointerId) return;
+      drag = false; pointerId = null;
+    };
+    th.addEventListener('pointerdown', function (e) {
+      drag = true; pointerId = e.pointerId;
+      try { th.setPointerCapture(e.pointerId); } catch (x) {}
+      e.preventDefault(); e.stopPropagation();
+    });
+    bar.addEventListener('pointerdown', function (e) {
+      if (e.target === th) return;
+      seek(e);
+    });
+    // Listen on the window while dragging: the pointer frequently leaves the 14px bar on a phone.
+    window.addEventListener('pointermove', function (e) { if (drag) { e.preventDefault(); seek(e); } }, { passive: false });
+    window.addEventListener('pointerup', stop);
+    window.addEventListener('pointercancel', stop);
+    window.addEventListener('blur', function () { drag = false; pointerId = null; });
+  }
+
+  function resetProgressUI() {
+    var slider = $('progRange'), counter = $('pageCounter');
+    if (slider) { slider.max = 1; slider.value = 1; }
+    if (counter) counter.textContent = '— / —';
+    updateScrollbar(0);
+  }
+
+  // ---- Tap zones: which screen area toggles the progress panel ----
+  function tapZoneRects() {
+    var W = window.innerWidth, H = window.innerHeight;
+    var s = Math.min(60, Math.max(10, Number(state.settings.tapZoneSize) || 30)) / 100;
+    var z = state.settings.tapZone || 'center';
+    if (z === 'topbot') return [{ left: 0, top: 0, width: W, height: H * s }, { left: 0, top: H * (1 - s), width: W, height: H * s }];
+    if (z === 'sides') return [{ left: 0, top: 0, width: W * s, height: H }, { left: W * (1 - s), top: 0, width: W * s, height: H }];
+    return [{ left: (W - W * s) / 2, top: (H - H * s) / 2, width: W * s, height: H * s }];
+  }
+  function inTapZone(pt) {
+    if (!pt) return false;
+    return tapZoneRects().some(function (r) {
+      return pt.x >= r.left && pt.x <= r.left + r.width && pt.y >= r.top && pt.y <= r.top + r.height;
+    });
+  }
+  /** Shows the active tap zone; fades out smoothly after ~1.3 s (or instantly on the first touch). */
+  function showTapHint() {
+    var host = $('tapHint'); if (!host || !state.openBookId) return;
+    clearTimeout(state.tapHintTimer);                    // never stack timers
+    host.hidden = false;                                 // unhide first: a display:none host has no box to measure against
+    host.classList.remove('fade');
+    var hb = host.getBoundingClientRect();               // the hint lives inside #rbody (below the top bar)
+    host.textContent = '';
+    tapZoneRects().forEach(function (r) {
+      var b = document.createElement('div');
+      b.className = 'tap-hint-box';
+      b.style.left = (r.left - hb.left) + 'px'; b.style.top = (r.top - hb.top) + 'px';
+      b.style.width = r.width + 'px'; b.style.height = Math.max(0, Math.min(r.height, hb.height)) + 'px';
+      host.appendChild(b);
+    });
+    state.tapHintTimer = setTimeout(fadeTapHint, 1300);
+  }
+  function fadeTapHint() {
+    var host = $('tapHint'); if (!host || host.hidden) return;
+    host.classList.add('fade');
+    state.tapHintTimer = setTimeout(function () { host.hidden = true; host.classList.remove('fade'); }, 500);
+  }
+  function hideTapHint() {
+    clearTimeout(state.tapHintTimer);                    // first touch: cancel the pending fade timer
+    state.tapHintTimer = null;
+    var host = $('tapHint'); if (host) { host.hidden = true; host.classList.remove('fade'); }
+  }
+  function setTapZone(z) {
+    if (['center', 'topbot', 'sides'].indexOf(z) < 0) return;
+    state.settings.tapZone = z;
+    setSetting('tapZone', z);
+    updateTapZoneUI();
+    if (state.openBookId) showTapHint();                 // preview the new zone right away
+  }
+  function updateTapZoneUI() {
+    var cur = state.settings.tapZone || 'center';
+    var menu = $('tzMenu'), ico = $('tzIco');
+    if (menu) {
+      menu.querySelectorAll('.dd-item[data-value]').forEach(function (b) {
+        var on = b.getAttribute('data-value') === cur;
+        b.classList.toggle('active', on);
+        b.setAttribute('aria-checked', String(on));
+        if (on && ico) {
+          var svg = b.querySelector('svg');
+          if (svg) ico.innerHTML = svg.outerHTML;
+        }
+      });
+    }
+    var zs = $('zoneSize'), zv = $('zoneSizeVal');
+    if (zs) zs.value = state.settings.tapZoneSize;
+    if (zv) zv.textContent = state.settings.tapZoneSize + '%';
+  }
+
+
+  /** Wires everything inside the two bottom panels (orientation menus, language menu, sliders, tap-zone control). */
+  function bindReaderPanels() {
+    buildOrientMenu($('oMenuSet'));
+    buildOrientMenu($('oMenuBot'));
+    fillOrientButtons();
+    bindRightScrollbar();
+    var bSet = $('oBtnSet'), bBot = $('oBtnBot'), bLang = $('spLangBtn'), bFont = $('spFontBtn');
+    if (bSet) bSet.addEventListener('click', function (e) { toggleDD(e, 'oMenuSet'); });
+    if (bBot) bBot.addEventListener('click', function (e) { toggleDD(e, 'oMenuBot'); });
+    if (bLang) bLang.addEventListener('click', function (e) { toggleDD(e, 'spLangMenu'); });
+    if (bFont) bFont.addEventListener('click', function (e) { toggleDD(e, 'spFontMenu'); });
+
+    // Выпадающий список выравнивания текста (#spAlignBtn / #spAlignMenu)
+    var alBtn = $('spAlignBtn'), alMenu = $('spAlignMenu');
+    if (alBtn) alBtn.addEventListener('click', function (e) { toggleDD(e, 'spAlignMenu'); });
+    if (alMenu) {
+      alMenu.querySelectorAll('.dd-item[data-align]').forEach(function (b) {
+        b.addEventListener('click', function () {
+          state.settings.align = this.getAttribute('data-align');
+          applyFontSettings();
+          setSetting('align', state.settings.align);
+          closeAllDDs();
+        });
+      });
+    }
+
+    // Page slider: the counter follows the thumb live, the book jumps on release (debounced while dragging)
+    var slider = $('progRange');
+    if (slider) {
+      slider.addEventListener('pointerdown', function () { state.progDragging = true; });
+      slider.addEventListener('pointerup', function () { state.progDragging = false; });
+      slider.addEventListener('pointercancel', function () { state.progDragging = false; });
+      slider.addEventListener('input', function () {
+        var total = Number(this.max) || 1, v = Number(this.value) || 1;
+        var info = Reader.pageInfo();
+        $('pageCounter').textContent = info && info.percent ? Math.round(v / total * 100) + '%' : v + ' / ' + total;
+        clearTimeout(state.goTimer);
+        state.goTimer = setTimeout(function () { Reader.goToPage(Number(slider.value)); }, 220);
+      });
+      slider.addEventListener('change', function () {
+        clearTimeout(state.goTimer);
+        Reader.goToPage(Number(this.value));
+        if (state.openBookId) saveProgressLS(state.openBookId, Reader.snapshot() || state.pendingProgress || {}, state.openBookTitle);
+      });
+    }
+
+    // Compact tap-zone dropdown + active-zone size
+    var tzBtn = $('tzBtn'), tzMenu = $('tzMenu');
+    if (tzBtn) tzBtn.addEventListener('click', function (e) { toggleDD(e, 'tzMenu'); });
+    if (tzMenu) {
+      tzMenu.querySelectorAll('.dd-item[data-value]').forEach(function (b) {
+        b.addEventListener('click', function () {
+          setTapZone(this.getAttribute('data-value'));
+          closeAllDDs();
+        });
+      });
+    }
+
+    // Главный <select id="fontFamilySet"> на вкладке настроек
+    var fontSet = $('fontFamilySet');
+    if (fontSet) fontSet.addEventListener('change', function () {
+      state.settings.fontFamily = fontById(this.value).id;
+      setSetting('fontFamily', state.settings.fontFamily);
+      applyFontSettings();
+    });
+
+    var zs = $('zoneSize');
+    if (zs) {
+      zs.addEventListener('input', function () {
+        state.settings.tapZoneSize = Number(this.value);
+        $('zoneSizeVal').textContent = this.value + '%';
+      });
+      zs.addEventListener('change', function () {
+        setSetting('tapZoneSize', Number(this.value));
+        if (state.openBookId) showTapHint();
+      });
+    }
+    updateTapZoneUI();
+    updateOrientUI();
+
+    // A press outside any dropdown closes every open dropdown menu
+    document.addEventListener('pointerdown', function (e) {
+      if (e.target.closest && e.target.closest('.dd-wrap')) return;
+      closeAllDDs();
+    }, true);
+
+    // Orientation or zoom changed anywhere (Settings tab, system rotation, boot load): sync both dropdowns + summary
+    Display.onChange(function () { updateOrientUI(); });
+  }
+
+
+
+  // ---- Contents / bookmarks bottom sheet ----
+  function bindTocSheet() {
+    var sheet = $('tocSheet'); if (!sheet) return;
+    $('tocBackdrop').addEventListener('click', closeTocSheet);
+    $('tocClose').addEventListener('click', closeTocSheet);
+    $('tocTabContents').addEventListener('click', function () { setTocTab('contents'); });
+    $('tocTabBookmarks').addEventListener('click', function () { setTocTab('bookmarks'); });
+    var y0 = null, panel = $('tocPanel'), grab = $('tocGrab');
+    if (grab) {
+      grab.addEventListener('pointerdown', function (e) { y0 = e.clientY; grab.setPointerCapture(e.pointerId); });
+      grab.addEventListener('pointermove', function (e) { if (y0 != null) panel.style.transform = 'translateY(' + Math.max(0, e.clientY - y0) + 'px)'; });
+      grab.addEventListener('pointerup', function (e) {
+        var dy = y0 == null ? 0 : e.clientY - y0; y0 = null; panel.style.transform = '';
+        if (dy > 70) closeTocSheet();
+      });
+    }
+  }
+
+  function openTocSheet() {
+    if (!state.openBookId) return;
+    var sheet = $('tocSheet'); if (!sheet) return;
+    sheet.hidden = false;
+    var panel = $('tocPanel'); if (panel) panel.style.transform = '';
+    setTocTab(state.tocTab || 'contents');
+  }
+
+  function closeTocSheet() {
+    var sheet = $('tocSheet'); if (!sheet || sheet.hidden) return;
+    sheet.hidden = true;
+  }
+
+  function setTocTab(which) {
+    state.tocTab = which;
+    var c = $('tocTabContents'), b = $('tocTabBookmarks');
+    if (c) { c.classList.toggle('active', which === 'contents'); c.setAttribute('aria-selected', String(which === 'contents')); }
+    if (b) { b.classList.toggle('active', which === 'bookmarks'); b.setAttribute('aria-selected', String(which === 'bookmarks')); }
+    var bc = $('tocBodyContents'), bb = $('tocBodyBookmarks');
+    if (bc) bc.hidden = which !== 'contents';
+    if (bb) bb.hidden = which !== 'bookmarks';
+    if (which === 'contents') renderTocContents(); else renderTocBookmarks();
+  }
+
+  function renderTocContents() {
+    var box = $('tocBodyContents'); if (!box) return;
+    box.textContent = '';
+    var wait = document.createElement('div'); wait.className = 'toc-empty'; wait.textContent = '…'; box.appendChild(wait);
+    var token = state.tocToken = (state.tocToken || 0) + 1;
+    Reader.toc().then(function (items) {
+      if (state.tocToken !== token) return;                     // a newer sheet open replaced this render
+      box.textContent = '';
+      if (!items || !items.length) {
+        var e = document.createElement('div'); e.className = 'toc-empty'; e.textContent = I18N.t('noChapters');
+        box.appendChild(e);
+        return;
+      }
+      items.forEach(function (it) {
+        var row = document.createElement('button');
+        row.type = 'button'; row.className = 'toc-row';
+        row.style.paddingLeft = (10 + (it.level || 0) * 16) + 'px';
+        var t = document.createElement('span'); t.className = 'toc-title'; t.textContent = it.title; row.appendChild(t);
+        if (it.page) { var pg = document.createElement('span'); pg.className = 'toc-page'; pg.textContent = it.page; row.appendChild(pg); }
+        row.addEventListener('click', function () { closeTocSheet(); Reader.goToItem(it); });
+        box.appendChild(row);
+      });
+    });
+  }
+
+  function renderTocBookmarks() {
+    var box = $('tocBodyBookmarks'); if (!box) return;
+    box.textContent = '';
+    if (!state.openBookId) return;
+    listBookmarks().then(function (marks) {
+      if (state.tocTab !== 'bookmarks') return;
+      box.textContent = '';
+      var mine = marks.filter(function (m) { return Number(m.bookId) === Number(state.openBookId); });
+      if (!mine.length) {
+        var e = document.createElement('div'); e.className = 'toc-empty'; e.textContent = I18N.t('noBookmarks');
+        box.appendChild(e);
+        return;
+      }
+      mine.forEach(function (m) {
+        var pct = Math.round((m.percentage || 0) * 100);
+        var row = document.createElement('div');
+        row.className = 'toc-row';
+        row.innerHTML = '<div class="toc-main"><div class="toc-title"></div><div class="toc-sub"></div></div>' +
+          '<button type="button" class="tbtn bm-del" aria-label="' + esc(I18N.t('delete')) + '">' +
+          '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2m3 0v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/></svg></button>';
+        row.querySelector('.toc-title').textContent = m.label || (pct + '%');
+        row.querySelector('.toc-sub').textContent = pct + '%' +
+          (m.location ? ' · ' + I18N.t('pageShort') + ' ' + m.location : '') +
+          (m.createdAt ? ' · ' + new Date(m.createdAt).toLocaleDateString() : '');
+        row.addEventListener('click', function (ev) {
+          if (ev.target.closest('.bm-del')) return;
+          closeTocSheet();
+          Reader.goToProgress(m);
+        });
+        row.querySelector('.bm-del').addEventListener('click', function () {
+          removeBookmark(m.id).then(renderTocBookmarks);
+        });
+        box.appendChild(row);
+      });
+    });
+  }
+
+  /** Top-bar bookmark button: saves the current page and shows a brief toast. */
+  function addBookmarkNow() {
+    if (!state.openBookId) return;
+    var p = Object.assign({}, state.pendingProgress || {});
+    var info = Reader.pageInfo();
+    var at = info && !info.percent
+      ? I18N.t('pageShort') + ' ' + info.current + '/' + info.total
+      : Math.round((p.percentage || 0) * 100) + '%';
+    addBookmark(state.openBookId, tf('bookmarkLabel', at), p.percentage || 0, p.cfi || null, {
+      location: p.location != null ? p.location : null,
+      frac: p.frac || 0,
+      tp: p.tp != null ? p.tp : null,
+      tf: p.tf || 0,
+      title: state.openBookTitle || ''
+    }).then(function () { UI.toast(I18N.t('bookmarkAdded'), 'success', 1600); })
+      .catch(function (e) { UI.toast(e.message, 'error'); });
   }
 
   // ===================== LANGUAGES OF A BOOK =====================
@@ -837,8 +1440,8 @@
 
   function applyBookLang(book) {
     return Promise.all([listLanguages(), db.dictionaries.toArray()]).then(function (r) {
-      state.currentLangCode = bookLangFor(book, r[0]);
-      Reader.setLanguage(state.currentLangCode);          // word boundaries for zh / ja / th …
+      var langs = orderLanguageRows(r[0]);
+      state.currentLangCode = bookLangFor(book, langs);
       fillBookLang(r[1]);
     }).catch(function () { state.currentLangCode = 'en'; });
   }
@@ -848,37 +1451,56 @@
     return (state.openBookId ? getBook(state.openBookId) : Promise.resolve(null)).then(applyBookLang);
   }
 
+  /** Fills the compact book-language dropdown in the settings panel (single source: languages.js). */
   function fillBookLang(dicts) {
-    var sel = $('bookLang'); if (!sel) return;
+    var menu = $('spLangMenu'); if (!menu) return;
     var have = {}; (dicts || []).forEach(function (d) { have[d.langCode] = 1; });
-    sel.textContent = '';
+    menu.textContent = '';
     LANGUAGES.forEach(function (l) {
-      var o = document.createElement('option'); o.value = l[0];
-      o.textContent = l[1] + ' (' + l[0] + ')' + (have[l[0]] ? ' ✓' : '');
-      sel.appendChild(o);
+      var b = document.createElement('button');
+      b.type = 'button'; b.className = 'dd-item'; b.setAttribute('role', 'menuitem');
+      b.setAttribute('data-lang', l[0]);
+      b.textContent = languageLabel(l[0]) + (have[l[0]] ? ' ✓' : '');
+      b.addEventListener('click', function () { setBookLangDD(l[0]); });
+      menu.appendChild(b);
     });
-    if (!Array.prototype.some.call(sel.options, function (o) { return o.value === state.currentLangCode; })) {
-      var x = document.createElement('option'); x.value = x.textContent = state.currentLangCode; sel.appendChild(x);
+    var cur = state.currentLangCode || 'en';
+    var known = LANGUAGES.some(function (l) { return l[0] === cur; });
+    if (cur && !known) {
+      var x = document.createElement('button');
+      x.type = 'button'; x.className = 'dd-item'; x.setAttribute('role', 'menuitem');
+      x.setAttribute('data-lang', cur);
+      x.textContent = languageName(cur);
+      x.addEventListener('click', function () { setBookLangDD(cur); });
+      menu.appendChild(x);
     }
-    sel.value = state.currentLangCode;
+    updateLangMenuUI();
   }
 
-  function bindBookLang() {
-    var sel = $('bookLang'); if (!sel) return;
-    sel.addEventListener('change', function () {
-      state.currentLangCode = sel.value;                       // dictionary + translation pair follow at once
-      Reader.setLanguage(sel.value); Reader.refreshMarks();
-      if (state.openBookId) db.books.update(Number(state.openBookId), { langCode: sel.value }).catch(function () {});
+  function updateLangMenuUI() {
+    var cur = state.currentLangCode || 'en';
+    document.querySelectorAll('#spLangMenu .dd-item').forEach(function (b) {
+      b.classList.toggle('active', b.getAttribute('data-lang') === cur);
     });
+    var chip = $('spLangCode'); if (chip) chip.textContent = cur.toUpperCase();
+  }
+
+  /** Picks the source language of the open book (dictionary + translation pair follow at once). */
+  function setBookLangDD(code) {
+    state.currentLangCode = code;
+    if (state.openBookId) db.books.update(Number(state.openBookId), { langCode: code }).catch(function () {});
+    updateLangMenuUI();
+    closeAllDDs();
   }
 
   function renderNativeSelect() {
     var sel = $('setNative'); if (!sel) return;
     sel.textContent = '';
     LANGUAGES.forEach(function (l) {
-      var o = document.createElement('option'); o.value = l[0]; o.textContent = l[1] + ' (' + l[0] + ')'; sel.appendChild(o);
+      var o = document.createElement('option'); o.value = l[0]; o.textContent = languageLabel(l[0]) + ' (' + l[0] + ')'; sel.appendChild(o);
     });
     sel.value = nativeCode();
+    updateLangRows();
   }
 
   // ===================== OFFLINE STATUS =====================
@@ -896,13 +1518,14 @@
   /** Shows whether the app is fully cached for offline use; fill=true also downloads whatever is still missing. */
   function refreshOfflineStatus(fill) {
     var el = $('offlineStatus'); if (!el) return;
-    if (!('serviceWorker' in navigator) || !window.isSecureContext) { el.textContent = I18N.t('offlineNoSW'); return; }
+    if (!('serviceWorker' in navigator) || !window.isSecureContext) { el.textContent = I18N.t('offlineNoSW'); updateStorageBadge(); return; }
     el.textContent = '…';
     var timeout = new Promise(function (r) { setTimeout(function () { r(null); }, fill ? 90000 : 8000); });
     Promise.race([swMessage(fill ? 'FILL' : 'STATUS'), timeout]).then(function (st) {
-      if (!st) { el.textContent = I18N.t('offlineNotReady'); return; }
+      if (!st) { el.textContent = I18N.t('offlineNotReady'); updateStorageBadge(); return; }
       el.textContent = st.ready ? tf('offlineReady', st.cached, st.total) : tf('offlineMissing', st.coreMissing);
-    }).catch(function () { el.textContent = I18N.t('offlineNotReady'); });
+      updateStorageBadge();
+    }).catch(function () { el.textContent = I18N.t('offlineNotReady'); updateStorageBadge(); });
   }
 
   function bindOffline() {
@@ -911,7 +1534,7 @@
 
   // ===================== SETTINGS =====================
   function bindSettings() {
-    document.querySelectorAll('.chip[data-theme]').forEach(function (b) {
+    document.querySelectorAll('.chip[data-theme], .theme-swatch[data-theme]').forEach(function (b) {
       b.addEventListener('click', function () {
         var t = this.getAttribute('data-theme');
         state.settings.theme = t;
@@ -919,80 +1542,186 @@
         setSetting('theme', t);
       });
     });
-    document.querySelectorAll('.chip[data-mode]').forEach(function (b) {
+    document.querySelectorAll('.chip[data-mode], .seg-btn[data-mode]').forEach(function (b) {
       b.addEventListener('click', function () {
         var m = this.getAttribute('data-mode');
         state.settings.readingMode = m;
-        document.querySelectorAll('.chip[data-mode]').forEach(function (x) {
-          x.classList.toggle('chip-active', x.getAttribute('data-mode') === m);
-        });
-        setSetting('readingMode', m);
         applyReadingMode();
+        setSetting('readingMode', m);
+      });
+    });
+    bindSettingsNav();
+  }
+
+  /** Accordion sub-views: every [data-sub] row toggles its panel, one panel open at a time. */
+  function bindSettingsNav() {
+    document.querySelectorAll('[data-sub]').forEach(function (btn) {
+      btn.addEventListener('click', function (e) {
+        if (e.target.closest('select,button:not([data-sub]),a,input,label')) return;
+        var id = btn.getAttribute('data-sub'), panel = $(id);
+        if (!panel) return;
+        var open = panel.hidden;
+        document.querySelectorAll('#tab-settings .set-sub').forEach(function (p) { p.hidden = true; });
+        document.querySelectorAll('#tab-settings .set-nav').forEach(function (b) { b.classList.remove('open'); });
+        panel.hidden = !open;
+        btn.classList.toggle('open', open);
+        btn.setAttribute('aria-expanded', String(open));
+        if (open && panel.scrollIntoView) panel.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      });
+      btn.addEventListener('keydown', function (e) {
+        if (e.target === btn && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); btn.click(); }
       });
     });
   }
 
-  function bindSettingsEvents() {
-    var fsMinus = document.getElementById('fsMinus');
-    var fsPlus = document.getElementById('fsPlus');
-    var align = document.getElementById('setAlign');
-    var lh = document.getElementById('setLineHeight');
-    var langSel = document.getElementById('setLang');
-    var lp = document.getElementById('setLongPress');
-
-    if (fsMinus) fsMinus.addEventListener('click', function () {
-      state.settings.fontSize = Math.max(12, state.settings.fontSize - 1);
-      applyFontSettings(); setSetting('fontSize', state.settings.fontSize);
-    });
-    if (fsPlus) fsPlus.addEventListener('click', function () {
-      state.settings.fontSize = Math.min(32, state.settings.fontSize + 1);
-      applyFontSettings(); setSetting('fontSize', state.settings.fontSize);
-    });
-    if (align) align.addEventListener('change', function () {
-      state.settings.align = this.value;
-      applyFontSettings(); setSetting('align', this.value);
-    });
-    if (lh) lh.addEventListener('input', function () {
-      state.settings.lineHeight = Number(this.value);
-      applyFontSettings(); setSetting('lineHeight', state.settings.lineHeight);
-    });
-    if (langSel) langSel.addEventListener('change', function () {
-      state.settings.lang = this.value;
-      I18N.set(this.value);
-      setSetting('lang', this.value);
-      // re-render dynamic, JS-built UI in the new language
-      renderSides(); renderQuizHome(); updateSortUI(); updateWordSortUI(); refreshLanguages(); renderSettingsControls(); refreshStorageInfo();
-    });
-    if (lp) lp.addEventListener('input', function () {
-      state.settings.longPressMs = Number(this.value);
-      Reader.setLongPressDuration(state.settings.longPressMs);
-      applyFontSettings();
-      setSetting('longPressMs', state.settings.longPressMs);
-    });
-
-    var addLang = document.getElementById('addLanguageBtn');
-    if (addLang) addLang.addEventListener('click', openLangModal);
+  /** Keeps the visible value of the two inline language rows in sync. */
+  function updateLangRows() {
+    var lv = $('langValue'), nv = $('nativeValue');
+    if (lv) {
+      var code = state.settings.lang || 'en';
+      lv.textContent = languageName(code) + ' (' + code.toUpperCase() + ')';
+    }
+    if (nv) {
+      var nc = nativeCode();
+      nv.textContent = languageName(nc) + ' (' + nc.toUpperCase() + ')';
+    }
   }
+
+function bindSettingsEvents() {
+  var fsMinus = document.getElementById('fsMinus');
+  var fsPlus = document.getElementById('fsPlus');
+  var align = document.getElementById('setAlign');
+  var lh = document.getElementById('setLineHeight');
+  var langSel = document.getElementById('setLang');
+  var nativeSel = document.getElementById('setNative');
+
+  // ----- Font size -----
+  if (fsMinus) fsMinus.addEventListener('click', function () {
+    state.settings.fontSize = Math.max(12, state.settings.fontSize - 1);
+    applyFontSettings(); setSetting('fontSize', state.settings.fontSize);
+  });
+  if (fsPlus) fsPlus.addEventListener('click', function () {
+    state.settings.fontSize = Math.min(32, state.settings.fontSize + 1);
+    applyFontSettings(); setSetting('fontSize', state.settings.fontSize);
+  });
+
+  // ----- Text alignment -----
+  if (align) align.addEventListener('change', function () {
+    state.settings.align = this.value;
+    applyFontSettings(); setSetting('align', this.value);
+  });
+
+  // ----- Line spacing -----
+  if (lh) lh.addEventListener('input', function () {
+    state.settings.lineHeight = Number(this.value);
+    applyFontSettings(); setSetting('lineHeight', state.settings.lineHeight);
+  });
+
+  // ----- Interface language (плоский select) -----
+  if (langSel) langSel.addEventListener('change', function () {
+    state.settings.lang = this.value;
+    I18N.set(this.value);
+    setSetting('lang', this.value);
+    updateLangRows();
+    // re-render dynamic, JS-built UI in the new language
+    renderSides();
+    renderQuizHome();
+    updateSortUI();
+    updateWordSortUI();
+    refreshLanguages();
+    renderSettingsControls();
+    refreshStorageInfo();
+    buildOrientMenu($('oMenuSet'));
+    buildOrientMenu($('oMenuBot'));
+    updateOrientUI();
+    updateTypeSummary();
+    updateStyleSummary();
+  });
+
+  // ----- Native language (плоский select) -----
+  if (nativeSel) nativeSel.addEventListener('change', function () {
+    state.settings.nativeLang = this.value;
+    setSetting('nativeLang', this.value);
+    updateLangRows();
+  });
+
+  // ----- Study languages: "+ Add" -----
+  var addLang = document.getElementById('addLanguageBtn');
+  if (addLang) {
+    // Клик по кнопке не должен раскрывать/закрывать аккордеон subStudy
+    addLang.addEventListener('click', function (e) {
+      e.stopPropagation();
+    });
+    addLang.addEventListener('click', openLangModal);
+  }
+
+  // ----- Reset all settings (Danger zone) -----
+  var resetBtn = document.getElementById('resetSettingsBtn');
+  if (resetBtn) resetBtn.addEventListener('click', function () {
+    UI.confirm(I18N.t('resetAllHint'), {
+      danger: true,
+      ok: I18N.t('resetAll')
+    }).then(function (yes) {
+      if (!yes) return;
+
+      var defaults = {
+        theme: 'light',
+        fontSize: 18,
+        fontFamily: 'system',
+        align: 'left',
+        lineHeight: 1.6,
+        readingMode: 'scroll',
+        longPressMs: 500,
+        glossOn: true,
+        glossSize: 55,
+        glossColor: 'amber',
+        lookColor: 'blue',
+        vocabColor: 'amber'
+      };
+
+      return Promise.all(Object.keys(defaults).map(function (k) {
+        state.settings[k] = defaults[k];
+        return setSetting(k, defaults[k]);
+      })).then(function () {
+        // Применяем визуальные изменения
+        applyTheme(state.settings.theme);
+        applyFontSettings();
+        applyMarkStyles();
+        applyReadingMode();
+        Reader.setLongPressDuration(state.settings.longPressMs);
+        renderSettingsControls();
+        UI.toast(I18N.t('resetDone'), 'success');
+      }).catch(function (err) {
+        UI.toast(I18N.t('errorGeneric') + ': ' + err.message, 'error');
+      });
+    });
+  });
+}
 
   function renderLangSelect() {
     var sel = document.getElementById('setLang');
     if (!sel) return;
     sel.innerHTML = '';
-    I18N.list().forEach(function (code) {
+    // interface languages: same shared order + flag as every other language list
+    sortLanguageCodes(I18N.list()).forEach(function (code) {
       var opt = document.createElement('option');
       opt.value = code;
-      opt.textContent = ENDONYMS[code] || code.toUpperCase();   // every language in its own script
+      opt.textContent = languageLabel(code) + ' (' + code.toUpperCase() + ')';
       opt.lang = code;
       if (code === state.settings.lang) opt.selected = true;
       sel.appendChild(opt);
     });
+    updateLangRows();
   }
 
   function applyReadingMode() {
     var m = state.settings.readingMode;
     document.documentElement.setAttribute('data-reading-mode', m);
-    document.querySelectorAll('.chip[data-mode]').forEach(function (b) {
-      b.classList.toggle('chip-active', b.getAttribute('data-mode') === m);
+    document.querySelectorAll('.chip[data-mode], .seg-btn[data-mode]').forEach(function (b) {
+      var on = b.getAttribute('data-mode') === m;
+      b.classList.toggle('chip-active', on);
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-pressed', String(on));
     });
     Reader.setReadingMode(m);
   }
@@ -1012,9 +1741,16 @@
     r.setProperty('--mk-vocab', dk ? v.dark : v.light);
     r.setProperty('--gloss-size', (st.glossSize / 100) + 'em');
     document.documentElement.classList.toggle('no-gloss', !st.glossOn);
-    document.documentElement.classList.toggle('no-hl-vocab', !st.hlVocab);     // two independent highlight switches
-    document.documentElement.classList.toggle('no-hl-look', !st.hlLook);
+    updateStyleSummary();
     Reader.updateStyles();
+  }
+
+  function updateStyleSummary() {
+    var el = $('styleSummary');
+    if (!el) return;
+    var g = paletteGet(GLOSS_COLORS, state.settings.glossColor);
+    var l = paletteGet(HILITE_COLORS, state.settings.lookColor);
+    el.textContent = state.settings.glossSize + '% • ' + I18N.t(g.name) + ' / ' + I18N.t(l.name);
   }
 
   function setSwitchLabels() {
@@ -1025,7 +1761,8 @@
 
   function renderSettingsControls() {
     setSwitchLabels();
-    document.querySelectorAll('[data-switch]').forEach(function (el) { el.setAttribute('aria-checked', String(!!state.settings[el.getAttribute('data-switch')])); });
+    var sw = $('glossOn');
+    if (sw) sw.setAttribute('aria-checked', String(!!state.settings.glossOn));
     document.querySelectorAll('[data-stepper]').forEach(function (el) {
       var k = el.getAttribute('data-stepper'), cfg = STEPPERS[k], out = el.querySelector('.stepper-val');
       if (!cfg || !out) return;
@@ -1035,6 +1772,11 @@
       el.querySelector('[data-step="1"]').disabled = val >= cfg.max;
     });
     document.querySelectorAll('[data-colorsel]').forEach(buildColorSelect);
+    updateFontOptions();
+    updateLangRows();
+    updateStyleSummary();
+    updateTypeSummary();
+    updateOrientUI();
     renderQuizHome();
   }
 
@@ -1076,16 +1818,10 @@
   }
 
   function bindDisplaySettings() {
-    var nat = $('setNative');
-    if (nat) nat.addEventListener('change', function () { state.settings.nativeLang = nat.value; setSetting('nativeLang', nat.value); });
-    var onSwitch = { glossOn: applyMarkStyles, hlVocab: applyMarkStyles, hlLook: applyMarkStyles, keepAwake: applySystem, keepAlive: applySystem, floatApps: applySystem, immersiveInstall: applySystem };
-    document.querySelectorAll('[data-switch]').forEach(function (el) {
-      el.addEventListener('click', function () {
-        var k = el.getAttribute('data-switch');
-        state.settings[k] = !state.settings[k];
-        setSetting(k, state.settings[k]); renderSettingsControls();
-        if (onSwitch[k]) onSwitch[k]();
-      });
+    var sw = $('glossOn');
+    if (sw) sw.addEventListener('click', function () {
+      state.settings.glossOn = !state.settings.glossOn;
+      setSetting('glossOn', state.settings.glossOn); renderSettingsControls(); applyMarkStyles();
     });
     document.querySelectorAll('[data-stepper]').forEach(function (el) {
       var k = el.getAttribute('data-stepper'), cfg = STEPPERS[k];
@@ -1094,6 +1830,7 @@
         var v = clampNum(state.settings[k] + cfg.step * Number(b.getAttribute('data-step')), cfg.min, cfg.max, state.settings[k]);
         state.settings[k] = v; setSetting(k, v); renderSettingsControls();
         if (k === 'glossSize') applyMarkStyles();
+        if (k === 'longPressMs') { Reader.setLongPressDuration(v); applyFontSettings(); }
       });
     });
     document.addEventListener('click', function (e) {         // outside click closes any open color dropdown
@@ -1115,9 +1852,21 @@
   function refreshStorageInfo() {
     var el = $('persistStatus'), us = $('storageUsage');
     if (el && navigator.storage && navigator.storage.persisted) {
-      navigator.storage.persisted().then(function (p) { el.textContent = p ? I18N.t('persistOn') : I18N.t('persistOff'); });
+      navigator.storage.persisted().then(function (p) { el.textContent = p ? I18N.t('persistOn') : I18N.t('persistOff'); updateStorageBadge(); });
     } else if (el) el.textContent = I18N.t('persistNA');
-    if (us) storageEstimate().then(function (e) { us.textContent = e ? fmtBytes(e.usage) + ' / ' + fmtBytes(e.quota) : '—'; });
+    if (us) storageEstimate().then(function (e) { us.textContent = e ? fmtBytes(e.usage) + ' / ' + fmtBytes(e.quota) : '—'; updateStorageBadge(); });
+    updateStorageBadge();
+  }
+
+  /** Single compact status badge on the primary Settings screen. */
+  function updateStorageBadge() {
+    var b = $('storageBadge'); if (!b) return;
+    var off = $('offlineStatus'), us = $('storageUsage');
+    var offText = off ? String(off.textContent || '').trim() : '';
+    var ready = /✓/.test(offText);
+    var usage = us && us.textContent && us.textContent !== '—' ? us.textContent : '';
+    b.textContent = (ready && offText ? offText : I18N.t('offlineStatus')) + (usage ? ' • ' + usage : '');
+    b.classList.toggle('ok', !!ready);
   }
 
   function bindBackup() {
@@ -1160,9 +1909,107 @@
   }
 
   // ===================== LANGUAGES =====================
-  function languageName(code) {
-    for (var i = 0; i < LANGUAGES.length; i++) if (LANGUAGES[i][0] === code) return LANGUAGES[i][1];
-    return code.toUpperCase();
+  // (languageName is defined above; the list itself is the shared LANGUAGES from languages.js)
+  /** Sorts language rows by the shared LANGUAGES order (never by code or by insertion). */
+  function orderLanguageRows(rows) {
+    var by = {};
+    (rows || []).forEach(function (l) { by[l.code] = l; });
+    return sortLanguageCodes(Object.keys(by)).map(function (code) { return by[code]; });
+  }
+
+  // ===================== DICTIONARY MANAGEMENT (Settings → Dictionaries & translators) =====================
+  /** Effective template of one language: a non-empty custom value wins, else the preset default for this platform. */
+  function dictTemplateOf(kind, lang) {
+    var cfg = kind === 'dict' ? (lang.extDict || lang.externalDict) : (lang.extTrans || lang.externalTranslator);
+    if (cfg == null) return '';
+    if (typeof cfg === 'string') return cfg;
+    if (typeof cfg.custom === 'string' && cfg.custom.trim()) return cfg.custom.trim();
+    if (cfg.preset && cfg.preset !== 'custom') return ExtLinks.templateOf(cfg.preset, kind);
+    return '';
+  }
+
+  function dictPresetId(kind, lang) {
+    var cfg = kind === 'dict' ? (lang.extDict || lang.externalDict) : (lang.extTrans || lang.externalTranslator);
+    if (cfg && typeof cfg === 'object' && cfg.preset && cfg.preset !== 'custom') return cfg.preset;
+    return '';
+  }
+
+  /** Saves an edited template as the language's custom override (empty string = fall back to the preset default). */
+  function saveDictTemplate(lang, kind, value) {
+    var key = kind === 'dict' ? 'extDict' : 'extTrans';
+    var legacy = kind === 'dict' ? 'externalDict' : 'externalTranslator';
+    var patch = {};
+    patch[key] = { preset: dictPresetId(kind, lang), custom: String(value || '').trim() };
+    patch[legacy] = String(value || '').trim();
+    return updateLanguage(lang.id, patch);
+  }
+
+  /** Renders the editable URL templates / URI schemes for every study language, with a reset-to-default button. */
+  function renderDictManage() {
+    var box = $('dictManageList'); if (!box) return;
+    listLanguages().then(function (langs) {
+      langs = orderLanguageRows(langs);
+      box.textContent = '';
+      if (!langs.length) {
+        var e0 = document.createElement('div');
+        e0.className = 'hint'; e0.style.padding = '8px 0';
+        e0.textContent = I18N.t('noLanguages');
+        box.appendChild(e0);
+        return;
+      }
+      langs.forEach(function (l) {
+        var row = document.createElement('div');
+        row.className = 'dm-row';
+        var head = document.createElement('div');
+        head.className = 'dm-lang';
+        head.textContent = languageLabel(l.code) + ' (' + l.code.toUpperCase() + ')';
+        row.appendChild(head);
+        var fields = document.createElement('div');
+        fields.className = 'dm-fields';
+        // [kind, i18n label, placeholder example]
+        [['dict', 'webDictUrl', 'https://www.dict.cc/?s={word}'],
+         ['translator', 'extAppUri', 'https://translate.google.com/?sl={from}&tl={to}&text={text}']].forEach(function (f) {
+          var wrap = document.createElement('div');
+          wrap.className = 'dm-field';
+          var lab = document.createElement('label');
+          lab.textContent = I18N.t(f[1]);
+          wrap.appendChild(lab);
+          var ctrl = document.createElement('div');
+          ctrl.className = 'dm-ctrl';
+          var inp = document.createElement('input');
+          inp.type = 'text';
+          inp.className = 'inp dm-inp';
+          inp.spellcheck = false;
+          inp.autocomplete = 'off';
+          inp.placeholder = f[2];
+          inp.value = dictTemplateOf(f[0], l);
+          ctrl.appendChild(inp);
+          var rst = document.createElement('button');
+          rst.type = 'button';
+          rst.className = 'chip dm-reset';
+          rst.title = I18N.t('reset');
+          rst.textContent = '↺';
+          rst.addEventListener('click', function () {
+            saveDictTemplate(l, f[0], '').then(function () {          // clear the override → preset default again
+              inp.value = dictTemplateOf(f[0], l);
+              UI.toast(I18N.t('resetDone'), 'success', 1400);
+              refreshLanguages();
+            }).catch(function (err) { UI.toast(I18N.t('errorGeneric') + ': ' + err.message, 'error'); });
+          });
+          ctrl.appendChild(rst);
+          wrap.appendChild(ctrl);
+          inp.addEventListener('change', function () {
+            saveDictTemplate(l, f[0], inp.value).then(function () {
+              UI.toast(I18N.t('saved'), 'success', 1400);
+              refreshLanguages();
+            }).catch(function (err) { UI.toast(I18N.t('errorGeneric') + ': ' + err.message, 'error'); });
+          });
+          fields.appendChild(wrap);
+        });
+        row.appendChild(fields);
+        box.appendChild(row);
+      });
+    });
   }
 
   function presetLabel(kind, cfg) {
@@ -1175,11 +2022,13 @@
 
   function refreshLanguages() {
     return Promise.all([listLanguages(), db.dictionaries.toArray()]).then(function (r) {
-      var langs = r[0], dicts = {};
+      var langs = orderLanguageRows(r[0]), dicts = {};
       r[1].forEach(function (d) { dicts[d.langCode] = d; });
       var list = document.getElementById('langList');
       if (!list) return;
       list.innerHTML = '';
+      var summary = document.getElementById('studyLangSummary');
+      if (summary) summary.textContent = langs.length ? (langs.length + ' · ' + langs.map(function (l) { return languageLabel(l.code); }).slice(0, 2).join(', ') + (langs.length > 2 ? '…' : '')) : I18N.t('noLanguages');
       if (!langs.length) {
         list.innerHTML = '<div class="empty" style="padding:20px 0;font-size:13px">' + esc(I18N.t('noLanguages')) + '</div>';
         return;
@@ -1196,9 +2045,9 @@
         };
         row.innerHTML =
           '<input type="radio" name="activeLang" class="wchk" value="' + esc(l.code) + '"' + (l.code === active ? ' checked' : '') + ' aria-label="' + esc(I18N.t('useForReading')) + '">' +
-          '<div class="word-main"><div class="word-foreign">' + esc(languageName(l.code)) + ' (' + esc(l.code.toUpperCase()) + ')</div>' +
-          '<div class="word-sub">' + esc(dictTxt) + ' · ' + esc(presetLabel('dict', l.extDict || l.externalDict)) + ' · ' +
-          esc(presetLabel('translator', l.extTrans || l.externalTranslator)) + '</div></div>' +
+          '<div class="word-main"><div class="word-foreign">' + esc(languageLabel(l.code)) + ' (' + esc(l.code.toUpperCase()) + ')</div>' +
+          '<div class="word-sub">' + esc(dictTxt) + ' · ' + esc(presetLabel('dict', (langCfgForRow(l, 'web') || {}).preset || (l.extDict || l.externalDict))) + ' · ' +
+          esc(presetLabel('translator', (langCfgForRow(l, 'app') || {}).preset || (l.extTrans || l.externalTranslator))) + '</div></div>' +
           iconBtn('edit', I18N.t('edit'), '<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/>') +
           iconBtn('del', I18N.t('delete'), '<path d="M3 6h18M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2m3 0v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/>');
         row.querySelector('input').addEventListener('change', function () {
@@ -1215,9 +2064,9 @@
     });
   }
 
-  /** Fills a <select> with presets grouped as Apps / Web / Local, plus "Custom URL scheme". */
+  /** Fills a <select> with presets grouped as apps / translators / dictionaries, plus "Custom URL scheme". */
   function fillPresetSelect(sel, list, cfg) {
-    var labels = { app: 'grpApps', local: 'grpLocal', web: 'grpWeb' }, groups = {}, order = [];
+    var labels = { app: 'grpApps', local: 'grpLocal', web: 'grpWeb', translators: 'grpTranslators', dictionaries: 'grpDictionaries' }, groups = {}, order = [];
     sel.textContent = '';
     var none = document.createElement('option'); none.value = ''; none.textContent = '— ' + I18N.t('none') + ' —'; sel.appendChild(none);
     list.forEach(function (p) {
@@ -1232,15 +2081,173 @@
     sel.value = Array.prototype.some.call(sel.options, function (o) { return o.value === pre; }) ? pre : '';
   }
 
-  function syncCustomInputs() {
-    [['lExtDictSel', 'lExtDict'], ['lExtTransSel', 'lExtTrans']].forEach(function (p) {
-      $(p[1]).hidden = $(p[0]).value !== 'custom';
-    });
+  // ===================== LANGUAGE DIALOG: services =====================
+  // One "Language" dialog edits both targets of a language:
+  //   • online service (web URL template; translators and dictionaries grouped together)
+  //   • external application (Android/iOS deep link, same grouped list)
+  // The legacy hidden fields (#lExtDictSel/#lExtTransSel…) are still populated for backwards compatibility.
+  var LANG_PAIRS = [
+    { key: 'online', mode: 'web', defaultKind: 'dict',       visibleSel: 'langOnlineService', visibleUrl: 'langOnlineUrl', reset: 'langOnlineReset', list: langWebList },
+    { key: 'app',    mode: 'app', defaultKind: 'translator', visibleSel: 'langExtApp',        visibleUrl: 'langExtAppUrl', reset: 'langExtAppReset', list: langAppList }
+  ];
+
+  /** Looks a preset up in both collections; returns 'translator', 'dict' or ''. */
+  function langPresetKind(id) {
+    if (!id || id === 'custom') return '';
+    if (ExtLinks.find(ExtLinks.TRANSLATORS, id)) return 'translator';
+    if (ExtLinks.find(ExtLinks.DICTIONARIES, id)) return 'dict';
+    return '';
   }
 
-  function extCfgFromForm(selId, inpId) {
-    var preset = $(selId).value, custom = $(inpId).value.trim();
-    return { preset: preset, custom: custom };
+  function langPresetList(kind) {
+    return kind === 'translator' ? ExtLinks.TRANSLATORS : ExtLinks.DICTIONARIES;
+  }
+
+  /** A preset belongs to a row when it is a native-app preset (app row) or has a web address (web row). */
+  function langPresetInMode(id, mode) {
+    var kind = langPresetKind(id);
+    if (!kind) return false;
+    var p = ExtLinks.find(langPresetList(kind), id);
+    if (!p) return false;
+    if (mode === 'app') return p.group === 'app';
+    return !!(p.urls && p.urls.web) || !!p.web;
+  }
+
+  /** Default template shown by a row: the web address for online services, the platform deep link for apps. */
+  function langPresetUrl(preset, kind, mode) {
+    if (!preset || preset === 'custom' || !kind) return '';
+    var p = ExtLinks.find(langPresetList(kind), preset);
+    if (!p) return '';
+    if (mode === 'web') return (p.urls && p.urls.web) || p.web || '';
+    return ExtLinks.templateOf(preset, kind);
+  }
+
+  function presetItem(p, group) { return { id: p.id, label: p.label, group: group }; }
+
+  /** Online services: the five translators plus dictionary web services, grouped by role. */
+  var WEB_TRANSLATORS = { 'google-web': 1, 'yandex-web': 1, 'microsoft-web': 1, 'deepl-web': 1, 'papago-web': 1 };
+  function langWebList() {
+    var out = [], seen = {};
+    var add = function (p, group) {
+      if (seen[p.label]) return;                       // one entry per service name
+      seen[p.label] = 1;
+      out.push(presetItem(p, group));
+    };
+    ExtLinks.TRANSLATORS.forEach(function (p) { if (WEB_TRANSLATORS[p.id]) add(p, 'translators'); });
+    ExtLinks.DICTIONARIES.forEach(function (p) { if ((p.urls && p.urls.web) || p.web) add(p, 'dictionaries'); });
+    return out;
+  }
+
+  /** External apps: native-app presets from both collections, grouped by role and de-duplicated by name. */
+  function langAppList() {
+    var out = [], seen = {};
+    var add = function (p, group) {
+      if (seen[p.label]) return;
+      seen[p.label] = 1;
+      out.push(presetItem(p, group));
+    };
+    ExtLinks.TRANSLATORS.forEach(function (p) { if (p.group === 'app') add(p, 'translators'); });
+    ExtLinks.DICTIONARIES.forEach(function (p) { if (p.group === 'app') add(p, 'dictionaries'); });
+    return out;
+  }
+
+  function langCfgOf(lang, kind) {
+    return kind === 'dict' ? (lang.extDict || lang.externalDict) : (lang.extTrans || lang.externalTranslator);
+  }
+
+  /** Runtime config for a dictionary/translator action: the saved dialog row first, then the legacy slot. */
+  function langCfgForKind(lang, kind) {
+    var rows = lang ? [lang.app, lang.online] : [];
+    for (var i = 0; i < rows.length; i++) {
+      var row = rows[i];
+      if (!row) continue;
+      var preset = langPresetOfCfg(row), rowKind = row.kind || langPresetKind(preset);
+      if (rowKind === kind) return row;
+    }
+    return lang ? langCfgOf(lang, kind) : null;
+  }
+
+  function langPresetOfCfg(cfg) {
+    if (typeof cfg === 'string') return cfg.trim() ? 'custom' : '';
+    return (cfg && cfg.preset) || '';
+  }
+
+  function langCustomOfCfg(cfg) {
+    if (typeof cfg === 'string') return cfg.trim();
+    return cfg && typeof cfg.custom === 'string' ? cfg.custom.trim() : '';
+  }
+
+  /** True when the preset is a native-app preset (offered by the external-app row). */
+  function langPresetIsApp(id) {
+    var kind = langPresetKind(id);
+    if (!kind) return false;
+    var p = ExtLinks.find(langPresetList(kind), id);
+    return !!(p && p.group === 'app');
+  }
+
+  /** Saved configuration of one dialog row; newer records keep the two rows independently. */
+  function langCfgForRow(lang, mode) {
+    var key = mode === 'web' ? 'online' : 'app';
+    if (lang && Object.prototype.hasOwnProperty.call(lang, key)) {
+      var row = lang[key];
+      if (!row) return null;                            // this row was explicitly cleared
+      var rp = langPresetOfCfg(row), rc = langCustomOfCfg(row);
+      return { preset: rp === 'custom' ? 'custom' : rp, custom: rc };
+    }
+    var kinds = ['dict', 'translator'], fallback = null;
+    for (var i = 0; i < kinds.length; i++) {
+      var cfg = langCfgOf(lang || {}, kinds[i]), preset = langPresetOfCfg(cfg), custom = langCustomOfCfg(cfg);
+      if (!preset && !custom) continue;
+      // Rows saved by the current dialog remember where they came from; never show them in the other row.
+      if (cfg && typeof cfg === 'object' && cfg.via) {
+        if (cfg.via === mode) return { preset: preset || 'custom', custom: custom };
+        continue;
+      }
+      if (preset && preset !== 'custom') {
+        // Legacy app presets belong to the external-app row only, even though they also have a web address.
+        if (mode === 'web' && langPresetIsApp(preset)) continue;
+        if (langPresetInMode(preset, mode)) return { preset: preset, custom: custom };
+      }
+      if (!fallback) fallback = { preset: preset === 'custom' ? 'custom' : '', custom: custom };
+    }
+    return fallback;
+  }
+
+  function fillLangRow(pair, cfg) {
+    var sel = $(pair.visibleSel), url = $(pair.visibleUrl);
+    if (!sel) return;
+    fillPresetSelect(sel, pair.list(), cfg);
+    var preset = sel.value, kind = langPresetKind(preset), custom = langCustomOfCfg(cfg);
+    if (url) url.value = custom || langPresetUrl(preset, kind, pair.mode);
+  }
+
+  /** Mirrors the row selection into the hidden transport fields (older code/tests still read them). */
+  function syncLegacyTransport(dictCfg, transCfg) {
+    var ds = $('lExtDictSel'), dc = $('lExtDict'), ts = $('lExtTransSel'), tc = $('lExtTrans');
+    if (ds) fillPresetSelect(ds, ExtLinks.DICTIONARIES, dictCfg);
+    if (ts) fillPresetSelect(ts, ExtLinks.TRANSLATORS, transCfg);
+    if (dc) dc.value = langCustomOfCfg(dictCfg);
+    if (tc) tc.value = langCustomOfCfg(transCfg);
+  }
+
+  /** Reads one row: { kind, cfg }. A custom URL with no preset is stored as a custom template of the row's default kind. */
+  function extCfgFromForm(pair) {
+    var sel = $(pair.visibleSel);
+    var preset = sel ? sel.value : '';
+    var url = (($(pair.visibleUrl) || {}).value || '').trim();
+    if (!preset) {
+      return url ? { kind: pair.defaultKind, cfg: { preset: 'custom', custom: url, via: pair.mode, kind: pair.defaultKind } }
+                 : { kind: '', cfg: null };
+    }
+    var kind = langPresetKind(preset);
+    if (preset === 'custom') {
+      var ck = kind || pair.defaultKind;
+      return { kind: ck, cfg: { preset: 'custom', custom: url, via: pair.mode, kind: ck } };
+    }
+    var def = langPresetUrl(preset, kind, pair.mode);
+    // The web row always keeps its exact web address; the app row only stores a real user override.
+    var custom = pair.mode === 'web' ? url : (url && url !== def ? url : '');
+    return { kind: kind, cfg: { preset: preset, custom: custom, via: pair.mode, kind: kind } };
   }
 
   // ----- dictionary import (Web Worker: unzip / untar / xz / parse / index, UI stays responsive) -----
@@ -1268,33 +2275,58 @@
         else if (m.type === 'error') { cancelDictImport(); reject(new Error(m.message)); }
       };
       w.onerror = function (e) { cancelDictImport(); reject(new Error(e.message || 'Worker error')); };
-      w.postMessage({ type: 'import', file: file, lang: code, native: nativeCode() });
+      w.postMessage({ type: 'import', file: file, lang: code });
     });
   }
 
   function bindLangModal() {
     var save = document.getElementById('langSave');
     if (!save) return;
-    ['lExtDictSel', 'lExtTransSel'].forEach(function (id) { $(id).addEventListener('change', syncCustomInputs); });
+
+    LANG_PAIRS.forEach(function (pair) {
+      var sel = $(pair.visibleSel), url = $(pair.visibleUrl), reset = $(pair.reset);
+      if (sel) sel.addEventListener('change', function () {
+        var kind = langPresetKind(sel.value);
+        if (url) url.value = langPresetUrl(sel.value, kind, pair.mode);
+      });
+      if (reset) reset.addEventListener('click', function (e) {
+        e.preventDefault();
+        var kind = langPresetKind(sel && sel.value);
+        if (url) url.value = langPresetUrl(sel && sel.value, kind, pair.mode);
+      });
+    });
+
     save.addEventListener('click', function () {
       var edit = state.langEdit;
       var code = edit ? edit.code : document.getElementById('lCode').value;
       if (!code) { UI.toast(I18N.t('enterLangCode'), 'warn'); return; }
-      var d = extCfgFromForm('lExtDictSel', 'lExtDict'), t = extCfgFromForm('lExtTransSel', 'lExtTrans');
+
+      var d = { preset: '', custom: '' }, t = { preset: '', custom: '' };
+      var put = function (r) {
+        if (!r || !r.cfg) return;
+        if (r.kind === 'translator') t = r.cfg; else d = r.cfg;
+      };
+      var online = extCfgFromForm(LANG_PAIRS[0]);   // online service
+      var app = extCfgFromForm(LANG_PAIRS[1]);      // external app
+      put(online);
+      put(app);                                     // same kind: the external app wins the legacy slot
+
       var data = {
         code: code, extDict: d, extTrans: t,
-        externalDict: d.preset === 'custom' ? d.custom : '', externalTranslator: t.preset === 'custom' ? t.custom : ''
+        online: online.cfg || null, app: app.cfg || null,
+        externalDict: d.preset === 'custom' ? d.custom : '',
+        externalTranslator: t.preset === 'custom' ? t.custom : ''
       };
       var dictFile = document.getElementById('lDict').files[0];
       var saved = edit
-        ? updateLanguage(edit.id, { extDict: d, extTrans: t, externalDict: data.externalDict, externalTranslator: data.externalTranslator })
+        ? updateLanguage(edit.id, { extDict: d, extTrans: t, online: data.online, app: data.app, externalDict: data.externalDict, externalTranslator: data.externalTranslator })
         : addLanguage(data);
       saved.then(function () {
-        refreshLanguages(); resolveStudyLang();
+        refreshLanguages(); renderDictManage(); resolveStudyLang();
         if (!dictFile) { window.__closeLangModal(); return; }
         return importDictionary(code, dictFile).then(function (r) {
           UI.toast(tf('dictImported', r.count, r.name), 'success', 5000);
-          window.__closeLangModal(); refreshLanguages(); resolveStudyLang();
+          window.__closeLangModal(); refreshLanguages(); renderDictManage(); resolveStudyLang();
         });
       }).catch(function (err) { UI.toast(I18N.t('importError') + ': ' + err.message, 'error', 7000); });
     });
@@ -1313,7 +2345,7 @@
         var opt = document.createElement('option');
         opt.value = l[0];
         var added = have.indexOf(l[0]) > -1;
-        opt.textContent = l[1] + ' (' + l[0] + ')' + (added ? ' ✓' : '');
+        opt.textContent = languageLabel(l[0]) + ' (' + l[0] + ')' + (added ? ' ✓' : '');
         opt.disabled = added && !(state.langEdit && state.langEdit.code === l[0]);
         if (!opt.disabled && !firstFree) firstFree = l[0];
         sel.appendChild(opt);
@@ -1321,15 +2353,14 @@
       var e = state.langEdit;
       sel.value = e ? e.code : firstFree;
       sel.disabled = !!e;
-      $('lExtDict').value = e && e.extDict ? (e.extDict.custom || '') : (e ? e.externalDict || '' : '');
-      $('lExtTrans').value = e && e.extTrans ? (e.extTrans.custom || '') : (e ? e.externalTranslator || '' : '');
-      fillPresetSelect($('lExtDictSel'), ExtLinks.DICTIONARIES, e ? (e.extDict || e.externalDict) : null);
-      fillPresetSelect($('lExtTransSel'), ExtLinks.TRANSLATORS, e ? (e.extTrans || e.externalTranslator) : null);
-      syncCustomInputs();
+      fillLangRow(LANG_PAIRS[0], e ? langCfgForRow(e, 'web') : null);
+      fillLangRow(LANG_PAIRS[1], e ? langCfgForRow(e, 'app') : null);
+      syncLegacyTransport(e ? langCfgOf(e, 'dict') : null, e ? langCfgOf(e, 'translator') : null);
       var info = $('lDictInfo'); info.textContent = '';
       if (e) getDictionaryMeta(e.code).then(function (m) {
         info.textContent = m ? tf('dictCurrent', m.name || m.source || '', m.count) : '';
       });
+      renderDictManage();                               // список шаблонов теперь живёт в модалке
       document.getElementById('langModal').hidden = false;
     });
   }
@@ -1341,12 +2372,11 @@
     saveBtn.addEventListener('click', function () {
       var foreign = (document.getElementById('wForeign').value || '').trim() || '-';
       var translation = (document.getElementById('wTranslation').value || '').trim() || '-';
-      var transcription = (document.getElementById('wTranscription').value || '').trim();
       var context = (document.getElementById('wContext').value || '').trim() || '-';
       var sentenceTranslation = (document.getElementById('wSentenceTranslation').value || '').trim() || '-';
       var bookId = state._wordModalBookId != null ? state._wordModalBookId : state.openBookId;
       addWord({
-        foreign: foreign, translation: translation, transcription: transcription,
+        foreign: foreign, translation: translation,
         context: context, sentenceTranslation: sentenceTranslation,
         langCode: state.currentLangCode || 'en',
         bookId: bookId
@@ -1368,22 +2398,15 @@
   function openWordModal(word, sentence, bookId, opts) {
     opts = opts || {};
     word = word || '-';
-    sentence = (sentence && sentence !== '-') ? sentence : (opts.example || '-');
+    sentence = sentence || '-';
     var lang = state.currentLangCode || 'en';
     state._wordModalBookId = bookId || null;
     var active = document.activeElement;
     if (active && active !== document.body && active.blur) active.blur();     // drop any focused input (keyboard)
-    // translation and transcription are separate: from the bottom sheet they arrive ready; otherwise ask the dictionary
-    var pre = opts.translation != null
-      ? Promise.resolve({ tr: opts.translation, ipa: opts.transcription || '' })
-      : lookupEntries(lang, word, nativeCode()).then(function (r) {
-          var ipa = r && r.entries.filter(function (e) { return e[1]; })[0];
-          return { tr: r ? DictCore.shortGloss(r.entries) : '', ipa: ipa ? ipa[1] : '' };
-        }).catch(function () { return { tr: '', ipa: '' }; });
-    pre.then(function (x) {
+    var pre = opts.translation != null ? Promise.resolve(opts.translation) : lookupWord(lang, word).catch(function () { return null; });
+    pre.then(function (tr) {
       document.getElementById('wForeign').value = word;
-      document.getElementById('wTranscription').value = x.ipa || '';
-      document.getElementById('wTranslation').value = x.tr || '-';
+      document.getElementById('wTranslation').value = tr || '-';
       document.getElementById('wContext').value = sentence;
       document.getElementById('wSentenceTranslation').value = '-';
       document.getElementById('wordModal').hidden = false;
@@ -1673,26 +2696,37 @@
     updateQuizCounts(vis);
   }
 
-  function srsCfg() { return { newPerSession: state.settings.newPerSession }; }
+  function srsCfg(selectedCount) {
+    var n = state.settings.newPerSession;
+    // A session can never introduce more new words than the user has actually selected.
+    if (selectedCount != null) n = Math.min(n, Math.max(0, selectedCount));
+    return { newPerSession: n };
+  }
 
   /** Updates the Due / New / Learning counters, the "Selected n / m" header and the Start button state. */
   function updateQuizCounts(vis) {
     var q = state.quiz, now = Date.now();
     vis = vis || sortedVisible();
     var chosen = vis.filter(function (w) { return q.checked.has(w.id); });
-    var c = Quiz.counts(chosen, now, srsCfg());
+    var limit = state.settings.newPerSession;
+    var c = Quiz.counts(chosen, now, srsCfg(chosen.length));
     var sb = $('startQuizBtn');
     sb.disabled = c.queue === 0;
     $('statDue').textContent = c.due;
     $('statNew').textContent = c.newCount;
     $('statLearning').textContent = c.learning;
     $('wordsHeadCount').textContent = I18N.t('selected') + ': ' + chosen.length + ' / ' + vis.length;
-    var hint = $('quizHint');
+    var hint = $('quizHint'), msg = '';
     if (chosen.length && c.queue === 0) {
       var next = Quiz.nextDueAt(chosen, now);
-      hint.textContent = next ? tf('nextReviewIn', Quiz.formatInterval(next - now)) : I18N.t('newLimitZero');
-      hint.hidden = false;
-    } else hint.hidden = true;
+      msg = next ? tf('nextReviewIn', Quiz.formatInterval(next - now)) : I18N.t('newLimitZero');
+    } else if (chosen.length && limit > chosen.length) {
+      msg = tf('newLimitAboveSelected', limit, chosen.length);
+    }
+    if (hint) {
+      hint.textContent = msg;
+      hint.hidden = !msg;
+    }
   }
 
   // ----- SRS study session (SM-2 / Anki-style; see quiz.js) -----
@@ -1700,7 +2734,7 @@
     var q = state.quiz;
     var words = sortedVisible().filter(function (w) { return q.checked.has(w.id); });
     if (!words.length) return;
-    var sess = new Quiz.Session(words, Date.now(), srsCfg());
+    var sess = new Quiz.Session(words, Date.now(), srsCfg(words.length));
     if (sess.finished()) { UI.toast(I18N.t('nothingDue'), 'info'); return; }
     state.srs = sess;
     state.srsWrites = Promise.resolve();

@@ -1,32 +1,33 @@
-/* global getSetting, setSetting */
+/* global getSetting, setSetting, saveProgressLS */
 /**
  * Display — global book display settings, shared by the reader's quick-settings bar and the Settings tab.
  *
- *   screenMode   'windowed' | 'fullscreen'      Fullscreen API (+ webkit prefix), pseudo-fullscreen fallback (iOS iPhone)
- *   orientation  'auto' | 0 | 90 | 180 | 270    Screen Orientation API lock, CSS rotation fallback (iOS Safari)
+ *   orientation  0 | 90 | 180 | 270            CSS rotation of the reader only (the app chrome / tab bar stays portrait)
+ *                                               0 = portrait (bottom), 90 = right, 180 = top, 270 = left
+ *                                               (the UI shows the four icons rotated counter-clockwise; no “Auto” mode)
  *   bookZoom     0.5 … 4                        scales ONLY the book content (never the app chrome); continuous (0.01 steps)
  *   bookLocked   boolean                        freezes zoom + panning (also blocks pinch gestures)
+ *
+ * Fullscreen is intentionally not supported. This module never calls the Fullscreen API, never enters
+ * fullscreen automatically and never changes the screen mode.
  *
  * Horizontal position is not a setting: zoomed pages are panned by dragging (touch, or the left mouse button held down).
  *
  * Any control carrying one of these data attributes is wired automatically and kept in sync, wherever it lives:
  *   [data-disp="bookZoom"]   range input          [data-disp-val="bookZoom"]  value label
- *   [data-disp-screen="toggle|fullscreen|windowed"]          [data-disp-orient="auto|0|90|180|270"]
- *   [data-disp-lock]                                          [data-disp-reset="bookZoom"]
+ *   [data-disp-orient="0|90|180|270"]
+ *   [data-disp-lock]                              [data-disp-reset="bookZoom"]
  */
 var Display = (function () {
   'use strict';
 
-  var KEYS = ['screenMode', 'orientation', 'bookZoom', 'bookLocked'];
-  var DEFAULTS = { screenMode: 'windowed', orientation: 'auto', bookZoom: 1, bookLocked: false };
+  var KEYS = ['orientation', 'bookZoom', 'bookLocked'];
+  var DEFAULTS = { orientation: 0, bookZoom: 1, bookLocked: false };
   var LIMITS = { bookZoom: [0.5, 4, 0.01] };
-  // Screen.orientation.angle values → lock() types. 0° = portrait clockwise … 270° = landscape counter-clockwise.
-  var LOCK_TYPE = { 0: 'portrait-primary', 90: 'landscape-primary', 180: 'portrait-secondary', 270: 'landscape-secondary' };
 
   var S = Object.assign({}, DEFAULTS);
   var subs = [];
-  var active = false;            // true while the reader tab is showing (the orientation lock only applies then)
-  var lastVisChange = 0;         // when the page last became hidden / visible (system fullscreen exits happen around it)
+  var active = false;            // true while the reader tab is showing (rotation only applies then)
   var root = document.documentElement;
 
   var clamp = function (v, lo, hi) { return Math.min(hi, Math.max(lo, v)); };
@@ -38,8 +39,7 @@ var Display = (function () {
       if (!isFinite(n)) return DEFAULTS[k];
       return Number(clamp(round(n, L[2]), L[0], L[1]).toFixed(2));
     }
-    if (k === 'orientation') return (v === 0 || v === 90 || v === 180 || v === 270) ? v : (/^(0|90|180|270)$/.test(String(v)) ? Number(v) : 'auto');
-    if (k === 'screenMode') return v === 'fullscreen' ? 'fullscreen' : 'windowed';
+    if (k === 'orientation') return (v === 0 || v === 90 || v === 180 || v === 270) ? v : (/^(0|90|180|270)$/.test(String(v)) ? Number(v) : DEFAULTS.orientation);
     if (k === 'bookLocked') return !!v;
     return v;
   }
@@ -48,69 +48,101 @@ var Display = (function () {
   function onChange(fn) { subs.push(fn); }
   function emit(changed, opts) { subs.forEach(function (fn) { try { fn(get(), changed, opts || {}); } catch (e) { console.error('[Display]', e); } }); }
 
-  // ===================== Fullscreen =====================
-  function fsElement() { return document.fullscreenElement || document.webkitFullscreenElement || null; }
-  function setPseudo(on) { root.classList.toggle('pseudo-fs', !!on); }
+  // ===================== EPUB dark / AMOLED contrast =====================
+  /* EPUB files often hardcode text colors and white page backgrounds. Inject a high-specificity,
+     !important stylesheet into every EPUB iframe so Dark and AMOLED themes always stay readable. */
+  var EPUB_THEME_STYLE_ID = 'rl-theme-contrast';
 
-  /**
-   * Enters fullscreen. Resolves 'native' | 'pseudo' (no Fullscreen API at all, e.g. iPhone) | 'blocked' (the browser refused
-   * because there was no user gesture — the caller arms a one-shot gesture hook and retries on the next tap).
-   * navigationUI:'hide' asks the browser to keep its own navigation hints out of the way where it honours that.
-   */
-  function enterFullscreen() {
-    var el = root, req = el.requestFullscreen || el.webkitRequestFullscreen || el.msRequestFullscreen;
-    if (!req) { setPseudo(true); return Promise.resolve('pseudo'); }
-    function call(opts) { return Promise.resolve(opts ? req.call(el, opts) : req.call(el)); }
-    return call({ navigationUI: 'hide' })
-      .catch(function (e) { return e && e.name === 'TypeError' ? call() : Promise.reject(e); })    // options not understood: plain request
-      .then(function () { setPseudo(false); return 'native'; })
-      .catch(function () { return 'blocked'; });
+  function isDarkTheme() {
+    var t = root.getAttribute('data-theme');
+    return t === 'dark' || t === 'amoled';
   }
 
-  function exitFullscreen() {
-    setPseudo(false);
-    if (!fsElement()) return Promise.resolve();
-    var ex = document.exitFullscreen || document.webkitExitFullscreen || document.msExitFullscreen;
-    try { return Promise.resolve(ex && ex.call(document)).catch(function () {}); } catch (e) { return Promise.resolve(); }
+  function cssVar(cs, name, fallback) {
+    var v = cs.getPropertyValue(name).trim();
+    return v || fallback;
   }
 
-  /** Fullscreen follows the user's choice everywhere (it is NOT left when switching tabs: every re-entry makes the browser show its
-   *  own "viewing full screen" banner). */
-  function applyScreen() {
-    if (S.screenMode !== 'fullscreen') return exitFullscreen();
-    if (fsElement() || root.classList.contains('pseudo-fs')) return Promise.resolve();
-    return enterFullscreen().then(function (m) { if (m === 'blocked') armGesture(); return m; });
+  function epubThemeCss() {
+    var cs = getComputedStyle(root);
+    var text = cssVar(cs, '--text', '#121212');
+    var bg = cssVar(cs, '--bg', '#ffffff');
+    var accent = cssVar(cs, '--accent', '#1a73e8');
+    var sel = cssVar(cs, '--sel', 'rgba(26,115,232,.32)');
+    var rt = cssVar(cs, '--mk-rt', '#a15c00');
+    var vocab = cssVar(cs, '--mk-vocab', 'rgba(255,193,7,.40)');
+    var look = cssVar(cs, '--mk-look', 'rgba(66,165,245,.30)');
+    var dark = isDarkTheme();
+    var css = 'html,html body{background:' + bg + ' !important;color:' + text + ' !important;color-scheme:' + (dark ? 'dark' : 'light') + '}' +
+      'html ::selection{background:' + sel + ' !important;color:' + text + ' !important}';
+    if (!dark) return css;
+
+    var keep = ':not(#rl-theme-keep)'; // raises specificity so publisher rules lose even when they use !important
+    return css +
+      'html body *' + keep + '{color:' + text + ' !important;-webkit-text-fill-color:' + text + ' !important;background:transparent !important}' +
+      'html body a' + keep + ',html body a *' + keep + '{color:' + accent + ' !important;-webkit-text-fill-color:' + accent + ' !important}' +
+      'html body mark' + keep + '{background:' + vocab + ' !important;color:' + text + ' !important}' +
+      'html body .rt-vocab' + keep + '{background:' + vocab + ' !important}' +
+      'html body .rt-look' + keep + '{background:' + look + ' !important}' +
+      'html body .rt-vocab[data-tr]' + keep + '::before{color:' + rt + ' !important}' +
+      'html body img' + keep + ',html body svg' + keep + '{background:transparent !important}';
   }
 
-  // The browser only allows fullscreen / orientation lock right after a user gesture. When the system dropped them while the
-  // app was in the background, they are restored at once if possible, otherwise on the very next tap (invisible to the user).
-  var gestureArmed = false;
-  function armGesture() {
-    if (gestureArmed) return; gestureArmed = true;
-    var evs = ['pointerup', 'touchend', 'click', 'keydown'];
-    function fire() {
-      evs.forEach(function (t) { document.removeEventListener(t, fire, true); });
-      gestureArmed = false;
-      reapply(false);
+  function applyEpubTheme(doc) {
+    if (!doc) return;
+    var head = doc.head || doc.documentElement;
+    if (!head) return;
+    var st = doc.getElementById(EPUB_THEME_STYLE_ID);
+    if (!st) {
+      st = doc.createElement('style');
+      st.id = EPUB_THEME_STYLE_ID;
+      head.appendChild(st);
     }
-    evs.forEach(function (t) { document.addEventListener(t, fire, true); });
+    st.textContent = epubThemeCss();
   }
 
-  /** Re-applies the SAVED fullscreen + orientation state (the Settings always show the saved values). */
-  function reapply(silent) {
-    var jobs = [];
-    if (S.screenMode === 'fullscreen' && !fsElement() && !root.classList.contains('pseudo-fs')) jobs.push(applyScreen());
-    if (active && S.orientation !== 'auto') jobs.push(applyOrientation(silent));
-    return Promise.all(jobs);
+  function refreshEpubTheme() {
+    var wrap = document.getElementById('epubWrap');
+    if (!wrap) return;
+    var bg = cssVar(getComputedStyle(root), '--bg', '#ffffff');
+    wrap.querySelectorAll('iframe').forEach(function (fr) {
+      try { fr.style.backgroundColor = bg; } catch (e) {}
+      var doc = null;
+      try { doc = fr.contentDocument; } catch (e) {}
+      if (doc && doc.documentElement) applyEpubTheme(doc);
+      if (!fr._rlThemeHooked) {
+        fr._rlThemeHooked = true;
+        fr.addEventListener('load', function () {
+          try {
+            fr.style.backgroundColor = cssVar(getComputedStyle(root), '--bg', '#ffffff');
+            applyEpubTheme(fr.contentDocument);
+          } catch (e) {}
+        });
+      }
+    });
   }
 
-  function onFsChange() {
-    if (fsElement() || S.screenMode !== 'fullscreen' || root.classList.contains('pseudo-fs')) return;
-    // Fullscreen ended. Around a visibility change (external dictionary / translator, app switcher) that is the system's doing:
-    // keep the saved choice and restore it on return. Otherwise the user left fullscreen on purpose (system gesture / Back).
-    var system = document.visibilityState === 'hidden' || Date.now() - lastVisChange < 2500;
-    if (system) { armGesture(); return; }
-    set({ screenMode: 'windowed' });
+  function watchEpubTheme() {
+    var wrap = document.getElementById('epubWrap');
+    if (!wrap || typeof MutationObserver === 'undefined') { refreshEpubTheme(); return; }
+    // New iframes appear when a book is opened or the EPUB manager pre-renders neighbouring sections.
+    new MutationObserver(refreshEpubTheme).observe(wrap, { childList: true, subtree: true });
+    // Theme chips change <html data-theme>; repaint every already-loaded EPUB frame and refresh typography.
+    new MutationObserver(function () {
+      try { if (typeof Reader !== 'undefined' && typeof Reader.updateStyles === 'function') Reader.updateStyles(); } catch (e) {}
+      refreshEpubTheme();
+    }).observe(root, { attributes: true, attributeFilter: ['data-theme'] });
+    // Reader.updateStyles() is called for font/typography changes too; keep the contrast layer in sync.
+    if (typeof Reader !== 'undefined' && typeof Reader.updateStyles === 'function' && !Reader.__rlThemeHooked) {
+      var orig = Reader.updateStyles;
+      Reader.updateStyles = function () {
+        var r = orig.apply(this, arguments);
+        try { refreshEpubTheme(); } catch (e) {}
+        return r;
+      };
+      Reader.__rlThemeHooked = true;
+    }
+    refreshEpubTheme();
   }
 
   // ===================== Orientation =====================
@@ -129,25 +161,25 @@ var Display = (function () {
     try { if (screen.orientation && screen.orientation.unlock) screen.orientation.unlock(); } catch (e) {}
   }
 
-  /** Locks to the chosen angle: Screen Orientation API (entering fullscreen first when Chrome requires it), else CSS rotation. */
-  function applyOrientation(silent) {
-    var o = S.orientation;
-    if (!active || o === 'auto') { unlockOrientation(); return Promise.resolve('auto'); }
+  /** The app chrome (library, quiz, settings, tab bar) always stays in portrait; only the book rotates. */
+  function lockMainPortrait() {
     cssRotate(0);
-    var fallback = function () { if (silent) return 'none'; cssRotate(((o - currentAngle()) % 360 + 360) % 360); return 'css'; };
-    if (!(screen.orientation && screen.orientation.lock)) return Promise.resolve(fallback());
-    var type = LOCK_TYPE[o];
-    return screen.orientation.lock(type).then(function () { return 'api'; }).catch(function () {
-      if (silent) { armGesture(); return 'none'; }                   // not allowed right now (no gesture / not fullscreen): retry on the next tap
-      if (!fsElement() && !root.classList.contains('pseudo-fs')) {
-        // Chrome only allows lock() in fullscreen (outside an installed standalone window)
-        return enterFullscreen().then(function (m) {
-          if (m !== 'native') return fallback();
-          return screen.orientation.lock(type).then(function () { return 'api'; }).catch(fallback);
-        });
+    try {
+      if (screen.orientation && screen.orientation.lock) {
+        var p = screen.orientation.lock('portrait-primary');
+        if (p && p.catch) p.catch(function () {});
       }
-      return fallback();
-    });
+    } catch (e) {}
+  }
+
+  /** Rotates only the reader view with CSS so the main UI / bottom tab bar stay in portrait. Never enters fullscreen. */
+  function applyOrientation() {
+    var o = S.orientation;
+    if (!active) { unlockOrientation(); lockMainPortrait(); return Promise.resolve(0); }
+    // Keep the whole app in portrait; rotate only .reader-root (the tab bar lives outside it).
+    lockMainPortrait();
+    cssRotate(((o - currentAngle()) % 360 + 360) % 360);
+    return Promise.resolve('css');
   }
 
   // ===================== State =====================
@@ -174,44 +206,24 @@ var Display = (function () {
     if (!any && !opts.persist) return Promise.resolve();
     applyCss();
     var jobs = [];
-    if (changed.screenMode) jobs.push(applyScreen());
     if (changed.orientation) jobs.push(applyOrientation());
-    if (opts.transient) { /* system-initiated: show it, keep the saved preference */ }
-    else if (!opts.live) KEYS.forEach(function (k) { if (changed[k] || (opts.persist && k in patch)) setSetting(k, S[k]).catch(function () {}); });
-    else if (changed.bookZoom) persistZoomSoon();     // a process kill in the middle of a pinch must not lose the zoom
+    if (!opts.live) KEYS.forEach(function (k) { if (changed[k] || (opts.persist && k in patch)) setSetting(k, S[k]).catch(function () {}); });
     emit(changed, opts);
     render();
     return Promise.all(jobs);
   }
 
-  var zoomTimer = 0;
-  function persistZoomSoon() { clearTimeout(zoomTimer); zoomTimer = setTimeout(function () { setSetting('bookZoom', S.bookZoom).catch(function () {}); }, 500); }
-
   /** Loads the saved values (call once at boot). */
   function load() {
     return Promise.all(KEYS.map(function (k) { return getSetting(k, DEFAULTS[k]); })).then(function (vals) {
       KEYS.forEach(function (k, i) { S[k] = sanitize(k, vals[i]); });
-      applyCss(); emit({}, { load: true }); render();
+      applyCss(); emit({}, { load: true }); render(); lockMainPortrait();
     });
   }
 
-  /**
-   * The reader tab is shown. `fresh` = a book was just opened by a tap: only then fullscreen is (re-)entered if it is the
-   * saved choice and the system had left it; plain tab switches never touch fullscreen (no repeated banner).
-   */
-  function enterReader(fresh) {
-    active = true; applyCss();
-    return Promise.all([fresh ? applyScreen() : Promise.resolve(), applyOrientation()]);
-  }
-  /** The reader tab is hidden / closed: only the orientation lock is released. Fullscreen stays as the user left it. */
-  function leaveReader() { active = false; unlockOrientation(); return Promise.resolve(); }
-
-  /** Back from another app / the app switcher: re-assert what the system may have dropped (fullscreen, orientation lock, zoom, controls). */
-  function resume() {
-    lastVisChange = Date.now();
-    applyCss(); render();
-    reapply(true);
-  }
+  /** Reader opened / closed or its tab shown / hidden. Rotation only applies while reading. */
+  function enterReader() { active = true; applyCss(); return applyOrientation(); }
+  function leaveReader() { active = false; unlockOrientation(); lockMainPortrait(); return Promise.resolve(); }
 
   // ===================== Controls (reader bar + Settings tab) =====================
   function pct(k, v) { return Math.round(v * 100) + '%'; }
@@ -227,11 +239,6 @@ var Display = (function () {
       var k = el.getAttribute('data-disp-val'); el.textContent = pct(k, S[k]);
     });
     document.querySelectorAll('[data-disp-reset]').forEach(function (el) { el.disabled = S.bookLocked; });
-    document.querySelectorAll('[data-disp-screen]').forEach(function (el) {
-      var m = el.getAttribute('data-disp-screen'), full = S.screenMode === 'fullscreen';
-      if (m === 'toggle') { el.setAttribute('aria-pressed', String(full)); el.classList.toggle('active', full); }
-      else { var on = m === S.screenMode; el.setAttribute('aria-pressed', String(on)); el.classList.toggle('chip-active', on); el.classList.toggle('active', on); }
-    });
     document.querySelectorAll('[data-disp-orient]').forEach(function (el) {
       var v = el.getAttribute('data-disp-orient'), on = String(S.orientation) === v;
       el.setAttribute('aria-pressed', String(on)); el.classList.toggle('active', on); el.classList.toggle('chip-active', on);
@@ -245,6 +252,11 @@ var Display = (function () {
   }
 
   function bind() {
+    function onOrientationChange() {
+      if (active) applyOrientation();
+    }
+    if (screen.orientation && screen.orientation.addEventListener) screen.orientation.addEventListener('change', onOrientationChange);
+    else window.addEventListener('orientationchange', onOrientationChange);
     document.addEventListener('input', function (e) {
       var el = e.target.closest && e.target.closest('input[data-disp]');
       if (el) set((function (o) { o[el.getAttribute('data-disp')] = el.value; return o; })({}), { live: true });
@@ -254,31 +266,23 @@ var Display = (function () {
       if (el) { var k = el.getAttribute('data-disp'), p = {}; p[k] = el.value; set(p, { persist: true }); }
     });
     document.addEventListener('click', function (e) {
-      var t = e.target.closest && e.target.closest('[data-disp-screen],[data-disp-orient],[data-disp-lock],[data-disp-reset]');
+      var t = e.target.closest && e.target.closest('[data-disp-orient],[data-disp-lock],[data-disp-reset]');
       if (!t || t.disabled) return;
-      if (t.hasAttribute('data-disp-screen')) {
-        var m = t.getAttribute('data-disp-screen');
-        set({ screenMode: m === 'toggle' ? (S.screenMode === 'fullscreen' ? 'windowed' : 'fullscreen') : m });
-      } else if (t.hasAttribute('data-disp-orient')) {
-        var v = t.getAttribute('data-disp-orient'), inBar = !!t.closest('.qbar');
-        // in the reader bar, tapping the active rotation again releases the lock
-        set({ orientation: inBar && String(S.orientation) === v ? 'auto' : v });
+      if (t.hasAttribute('data-disp-orient')) {
+        // Exactly four locks, no text and no “Auto”: tapping a button always selects that angle.
+        set({ orientation: t.getAttribute('data-disp-orient') });
       } else if (t.hasAttribute('data-disp-lock')) {
         set({ bookLocked: !S.bookLocked }, { force: true });
       } else if (t.hasAttribute('data-disp-reset')) {
         var key = t.getAttribute('data-disp-reset'), pp = {}; pp[key] = DEFAULTS[key]; set(pp, { persist: true });
       }
     });
-    document.addEventListener('visibilitychange', function () { lastVisChange = Date.now(); if (document.visibilityState === 'visible') resume(); });
-    window.addEventListener('pageshow', resume);
-    window.addEventListener('focus', function () { resume(); });
-    document.addEventListener('fullscreenchange', onFsChange);
-    document.addEventListener('webkitfullscreenchange', onFsChange);
+    watchEpubTheme();
     render();
   }
 
   return {
     get: get, set: set, load: load, bind: bind, render: render, onChange: onChange,
-    enterReader: enterReader, leaveReader: leaveReader, resume: resume, DEFAULTS: DEFAULTS, LIMITS: LIMITS
+    enterReader: enterReader, leaveReader: leaveReader, DEFAULTS: DEFAULTS, LIMITS: LIMITS
   };
 })();
