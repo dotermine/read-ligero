@@ -188,6 +188,7 @@ var Display = (function () {
     root.classList.toggle('book-locked', S.bookLocked);
   }
 
+  var liveRaf = 0;
   /**
    * Updates settings. opts.live: no persistence / side effects yet (used while dragging a slider or pinching;
    * the final value is persisted by the 'change' event / gesture end). opts.force: bypass the lock.
@@ -204,6 +205,15 @@ var Display = (function () {
     // end of a gesture / slider drag: tell the reader to commit (re-render at the final zoom) even if the value did not change
     if (opts.persist && 'bookZoom' in patch && !S.bookLocked) { changed.bookZoom = true; any = true; }
     if (!any && !opts.persist) return Promise.resolve();
+    // Live zoom (pinch / slider drag): touchmove fires far more often than frames — a full style recalculation
+    // and control re-render per event is exactly what froze the UI while zooming. The CSS variable repaint and
+    // the control sync are coalesced into ONE requestAnimationFrame; the reader's transform preview still
+    // reacts to every event immediately.
+    if (opts.live && changed.bookZoom) {
+      emit(changed, opts);
+      if (!liveRaf) liveRaf = requestAnimationFrame(function () { liveRaf = 0; applyCss(); render(); });
+      return Promise.resolve();
+    }
     applyCss();
     var jobs = [];
     if (changed.orientation) jobs.push(applyOrientation());

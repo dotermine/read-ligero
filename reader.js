@@ -14,11 +14,20 @@ const Reader = (() => {
   // CMaps + standard fonts are shipped locally (and precached by the service worker) so every PDF renders offline
   const PDF_ASSETS = { cMapUrl: 'lib/cmaps/', cMapPacked: true, standardFontDataUrl: 'lib/standard_fonts/' };
 
-  let lpMs = 500, mode = 'scroll', cur = null, seq = 0, sel = null, timer = 0;
+  let lpMs = 500, mode = 'scroll', cur = null, seq = 0, sel = null, timer = 0, pinchFocal = null;
   const cb = {}; // select / clear / blank callbacks
 
   const setLongPressDuration = ms => { lpMs = Math.max(200, Math.min(2000, Number(ms) || 500)); };
   const EDGE = 72;   // px: a tap this close to the top / bottom of the screen belongs to the toolbars, not to the text
+    /** Переводит экранные координаты клика (clientX, clientY) в систему координат повёрнутого body */
+  function toAppPoint(x, y) {
+    const rot = document.documentElement.dataset.cssRotate;
+    if (rot === '90') return { x: y, y: window.innerWidth - x };
+    if (rot === '270') return { x: window.innerHeight - y, y: x };
+    if (rot === '180') return { x: window.innerWidth - x, y: window.innerHeight - y };
+    return { x, y };
+  }
+
   const setReadingMode = m => { mode = m === 'page' ? 'page' : 'scroll'; };
 
   // ===================== Vocabulary marks =====================
@@ -176,6 +185,18 @@ const Reader = (() => {
     return n && n.nodeType === 3 ? { n, o } : null;
   }
   const hit = (r, x, y, p = 6) => [...r.getClientRects()].some(k => x >= k.left - p && x <= k.right + p && y >= k.top - p && y <= k.bottom + p);
+
+  /** DOM Range for a caret at (x,y) of `doc` (both browser APIs); null when the point hits no text. */
+  function caretRange(doc, x, y) {
+    try {
+      if (doc.caretRangeFromPoint) return doc.caretRangeFromPoint(x, y);
+      if (doc.caretPositionFromPoint) {
+        const p = doc.caretPositionFromPoint(x, y);
+        if (p) { const r = doc.createRange(); r.setStart(p.offsetNode, p.offset); return r; }
+      }
+    } catch (e) {}
+    return null;
+  }
   const union = (a, b) => {
     const r = a.cloneRange();
     try {
@@ -317,16 +338,24 @@ const Reader = (() => {
       // (the app uses it to show / hide the toolbars).
       if (taps < 2) {
         const known = e.target && e.target.closest ? e.target.closest('.rt-mark') : null;
-        const fp = framePos(), py = e.clientY + fp.top, atEdge = py <= EDGE || py >= innerHeight - EDGE;
+        const fp = framePos();
+        const appPt = toAppPoint(e.clientX + fp.left, e.clientY + fp.top);
+        const appH = (document.documentElement.dataset.cssRotate === '90' || document.documentElement.dataset.cssRotate === '270')
+          ? window.innerWidth
+          : window.innerHeight;
+        const atEdge = appPt.y <= EDGE || appPt.y >= appH - EDGE;
+
         if (known && !atEdge) {
           const r = pick(doc, e.clientX, e.clientY, 'word');
           if (r) { paint(r); emitSoon(0); return; }
         }
         if (sel) clearSel();
-        // Reported after the double-tap window, so the 2nd tap of a double-tap near an edge never hits a freshly shown toolbar.
-        if (cb.blank) { const f = framePos(), pt = { x: e.clientX + f.left, y: e.clientY + f.top }; blankT = setTimeout(() => { if (cb.blank) cb.blank(pt); }, 300); }
+        if (cb.blank) {
+          blankT = setTimeout(() => { if (cb.blank) cb.blank(appPt); }, 300);
+        }
         return;
       }
+
 
       // Double tap → word selection + popup. Triple tap → sentence.
       const sent = taps >= 3;
@@ -344,19 +373,53 @@ const Reader = (() => {
   }
 
   // ===================== Isolated book zoom: pinch =====================
-  /** Two-finger pinch on the book scales ONLY the book (Display.bookZoom). Ignored while the view is locked. */
-  function attachPinch(root, signal) {
+  /** Main-document coordinates of the pinch midpoint — the anchor the zoom keeps fixed (null outside a pinch). */
+  const setPinchFocal = p => { pinchFocal = p; };
+  const clearPinchFocal = () => { pinchFocal = null; };
+
+  /**
+   * Two-finger pinch on the book scales ONLY the book (Display.bookZoom). Ignored while the view is locked.
+   * o.focal(point) receives the pinch midpoint (main-document coordinates) at gesture start and while it moves;
+   * the reader anchors the zoom there so the content under the fingers never jumps. o.focalDone() runs after the
+   * final commit (the gesture really ended).
+   */
+  function attachPinch(root, signal, o = {}) {
     let d0 = 0, z0 = 1, on = false;
     const dist = t => Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY);
+    /** Touch coordinates of an iframe body are iframe-local: translate the midpoint into main-document coordinates. */
+    const absMid = t => {
+      const m = { x: (t[0].clientX + t[1].clientX) / 2, y: (t[0].clientY + t[1].clientY) / 2 };
+      let fe = null;
+      try { fe = root.ownerDocument.defaultView.frameElement; } catch (e) {}
+      if (!fe) return m;
+      const r = fe.getBoundingClientRect();
+      return { x: m.x + r.left, y: m.y + r.top };
+    };
     root.addEventListener('touchstart', e => {
-      if (e.touches.length === 2 && !Display.get().bookLocked) { on = true; d0 = dist(e.touches) || 1; z0 = Display.get().bookZoom; clearSel(); }
+      if (e.touches.length === 2 && !Display.get().bookLocked) {
+        on = true;
+        d0 = dist(e.touches) || 1;
+        z0 = Display.get().bookZoom;
+        clearSel();
+        if (o.focal) o.focal(absMid(e.touches));
+      }
     }, { passive: true, signal });
+
     root.addEventListener('touchmove', e => {
       if (!on || e.touches.length !== 2) return;
       if (e.cancelable) e.preventDefault();
+      if (o.focal) o.focal(absMid(e.touches)); // Сначала обновляем точку фокуса!
       Display.set({ bookZoom: z0 * dist(e.touches) / d0 }, { live: true });
     }, { passive: false, signal });
-    const end = e => { if (on && e.touches.length < 2) { on = false; Display.set({ bookZoom: Display.get().bookZoom }, { persist: true }); } };
+
+    const end = e => {
+      if (on && e.touches.length < 2) {
+        on = false;
+        Display.set({ bookZoom: Display.get().bookZoom }, { persist: true });
+        if (o.focalDone) o.focalDone();
+      }
+    };
+
     root.addEventListener('touchend', end, { signal });
     root.addEventListener('touchcancel', end, { signal });
   }
@@ -413,27 +476,49 @@ const Reader = (() => {
       startFrac = Math.min(1, Math.max(0, at - (startPage - 1)));
     }
     const inner = document.createElement('div'); inner.className = 'pdf-inner'; wrap.replaceChildren(inner); // pages live in .pdf-inner (relative box; wide when zoomed)
-    let W = 0, cw = 0, raf = 0, zoomBuilt = 0, userMoved = false; c.page = startPage; c.frac = startFrac;
+    let W = 0, cw = 0, raf = 0, zoomBuilt = 0, userMoved = false, settling = true; c.page = startPage; c.frac = startFrac;
     // A real gesture must win over the delayed restore below (a scroll event cannot tell us apart).
     ['pointerdown', 'touchstart', 'wheel', 'keydown'].forEach(ev =>
-      wrap.addEventListener(ev, () => { userMoved = true; }, { passive: true, signal: c.ac.signal }));
+      wrap.addEventListener(ev, () => { userMoved = true; settling = false; }, { passive: true, signal: c.ac.signal }));
 
-    const release = el => { if (!el._on) return; el._on = false; el._gen++; try { el._task && el._task.cancel(); } catch (e) {} el.replaceChildren(); };
+    /** Re-applies the saved page/fraction exactly (idempotent; never fights a real user gesture). */
+    const applyRestore = () => {
+      if (cur !== c || userMoved) return;
+      const box = inner.children[Math.min(N, Math.max(1, startPage)) - 1];
+      if (!box) return;
+      wrap.scrollTop = Math.max(0, box.offsetTop + startFrac * box.offsetHeight - wrap.clientHeight * 0.3);
+      sync();
+    };
+
+    const release = el => {
+      if (!el._on) return; el._on = false; el._gen++;
+      const t = el._task; el._task = null;
+      if (t) { try { t.cancel(); } catch (e) {} try { t.promise.catch(() => {}); } catch (e) {} }  // cancelled on purpose: the rejection is always handled
+      el.replaceChildren();
+    };
     const draw = async el => { // canvas + text layer for one page
       if (el._on) return; el._on = true; const gen = ++el._gen;
+      let task = null;
       try {
         const page = await pdf.getPage(+el.dataset.n); if (el._gen !== gen) return;
         const vp = page.getViewport({ scale: cw / page.getViewport({ scale: 1 }).width }), dpr = window.devicePixelRatio || 1;
         el.style.width = vp.width + 'px'; el.style.height = vp.height + 'px';
         const cv = document.createElement('canvas'); cv.width = Math.round(vp.width * dpr); cv.height = Math.round(vp.height * dpr);
         el.append(cv);
-        const task = el._task = page.render({ canvasContext: cv.getContext('2d'), viewport: vp, transform: [cv.width / vp.width, 0, 0, cv.height / vp.height, 0, 0] });
-        const tc = await page.getTextContent(); if (el._gen !== gen) return;
+        task = el._task = page.render({ canvasContext: cv.getContext('2d'), viewport: vp, transform: [cv.width / vp.width, 0, 0, cv.height / vp.height, 0, 0] });
+        const tc = await page.getTextContent();
+        if (el._gen !== gen) { try { task.cancel(); } catch (e) {} return; }
         const layer = textLayer(tc, vp);
         applyMarks(layer); // vocabulary / lookup highlighting
         el.append(layer);
         await task.promise;
-      } catch (e) { if (el._gen === gen) el._on = false; if (!e || e.name !== 'RenderingCancelledException') throw e; }
+      } catch (e) {
+        if (el._gen === gen) el._on = false;
+        if (!e || e.name !== 'RenderingCancelledException') throw e;   // cancellation = intended during fast scrolling / zooming
+      } finally {
+        // abandoned mid-flight (page released while getPage/getTextContent was pending): keep the rejection handled
+        if (task && el._gen !== gen) { try { task.promise.catch(() => {}); } catch (e) {} }
+      }
     };
 
     const calc = () => { // current page + fraction of it under the 30 % line (exact position)
@@ -459,6 +544,7 @@ const Reader = (() => {
       }
       var box = inner.children[page - 1];
       if (box) {
+        userMoved = true; settling = false;          // a programmatic jump is an intentional position change
         wrap.scrollTop = Math.max(0, box.offsetTop + frac * (box.offsetHeight || 1) - wrap.clientHeight * 0.3);
         sync();
       }
@@ -467,60 +553,111 @@ const Reader = (() => {
     c.goToItem = it => c.goToPage(it.page || 1);
     let zooming = false;
 
-    const build = async (at, frac, fx) => { // (re)creates page boxes for the current width; also used on resize / zoom
-      if (c.io) c.io.disconnect(); inner.replaceChildren();
+    /**
+     * (Re)creates the page boxes for the current width; also used on resize / zoom.
+     * focal/k (zoom commit): the content point {cx,cy} stays under the same screen point {sx,sy} after the
+     * re-render — zooming is anchored to the pinch midpoint / slider focus instead of an arbitrary line.
+     */
+    const build = async (at, frac, focal, k) => {
+      if (c.io) c.io.disconnect();
+      const rezoom = !!(focal && k && k !== 1);
       zoomBuilt = Display.get().bookZoom;
-      W = wrap.clientWidth; cw = Math.max(200, Math.min(W - 8, 900)) * zoomBuilt;
-      const h = (cw * base.height) / base.width, frag = document.createDocumentFragment();
+      W = wrap.clientWidth;
+      cw = Math.max(200, Math.min(W - 8, 900)) * zoomBuilt;
+      const h = (cw * base.height) / base.width;
+      const frag = document.createDocumentFragment();
+
       for (let n = 1; n <= N; n++) {
-        const el = document.createElement('div'); el.className = 'pdf-page'; el.dataset.n = n; el._gen = 0;
-        el.style.width = cw + 'px'; el.style.height = h + 'px'; frag.append(el);
+        const el = document.createElement('div');
+        el.className = 'pdf-page';
+        el.dataset.n = n;
+        el._gen = 0;
+        el.style.width = cw + 'px';
+        el.style.height = h + 'px';
+        frag.append(el);
       }
-      inner.append(frag);
-      c.io = new IntersectionObserver(es => es.forEach(en => { // lazy render + free far-away canvases
+
+      // Сначала подменяем DOM и сразу выставляем скролл, не сбрасывая transform раньше времени
+      inner.style.transform = '';
+      inner.style.willChange = '';
+      inner.replaceChildren(frag);
+
+      const box = inner.children[Math.min(N, Math.max(1, at)) - 1];
+      if (rezoom) {
+        wrap.scrollTop = Math.max(0, focal.cy * k - focal.sy);
+        wrap.scrollLeft = Math.max(0, focal.cx * k - focal.sx);
+      } else if (box) {
+        wrap.scrollTop = Math.max(0, box.offsetTop + (frac || 0) * box.offsetHeight - wrap.clientHeight * 0.3);
+      }
+
+      zooming = false;
+      if (box) await draw(box); // Сначала рисуем текущую страницу, чтобы не было мигания
+
+      c.io = new IntersectionObserver(es => es.forEach(en => {
         if (en.isIntersecting) draw(en.target).catch(e => console.warn('PDF page', en.target.dataset.n, e));
         else release(en.target);
       }), { root: wrap, rootMargin: '1500px 0px' });
       [...inner.children].forEach(el => c.io.observe(el));
-      const box = inner.children[Math.min(N, Math.max(1, at)) - 1];
-      wrap.scrollTop = Math.max(0, box.offsetTop + (frac || 0) * box.offsetHeight - wrap.clientHeight * 0.3);
-      if (fx != null) wrap.scrollLeft = Math.max(0, fx * wrap.scrollWidth - wrap.clientWidth / 2);   // keep the horizontal centre when zooming
-      inner.style.transform = ''; zooming = false;
-      await draw(box); // first visible page: errors surface to the fallback UI
+
       sync();
     };
 
-    wrap.addEventListener('scroll', () => { clearSel(); if (!raf) raf = requestAnimationFrame(sync); }, { passive: true, signal: c.ac.signal });
+
+    wrap.addEventListener('scroll', () => {
+      clearSel();
+      // During the restore window a browser-initiated scroll (URL bar collapse, late layout, keyboard) snaps
+      // back to the saved page instead of overwriting the position with an intermediate (wrong) one.
+      if (settling && !userMoved) { requestAnimationFrame(applyRestore); return; }
+      if (!raf) raf = requestAnimationFrame(sync);
+    }, { passive: true, signal: c.ac.signal });
     // Called (debounced) by the ResizeObserver on #bookStage; also commits a zoom change
     c.relayout = () => { if (cur === c && (wrap.clientWidth !== W || Display.get().bookZoom !== zoomBuilt)) c.commit(); };
+
+    /** Content point currently under the zoom anchor (pinch midpoint, else the viewport centre) + its on-screen point. */
+    const pdfFocal = () => {
+      let sx = wrap.clientWidth / 2, sy = wrap.clientHeight / 2;
+      if (pinchFocal) {
+        const r = wrap.getBoundingClientRect();
+        sx = Math.min(Math.max(pinchFocal.x - r.left, 0), wrap.clientWidth);
+        sy = Math.min(Math.max(pinchFocal.y - r.top, 0), wrap.clientHeight);
+      }
+      return { cx: wrap.scrollLeft + sx, cy: wrap.scrollTop + sy, sx, sy };
+    };
     // Smooth zoom: while pinching / dragging the slider the already-rendered pages are only scaled with a GPU transform
     // (real time, no re-render); when the gesture ends the pages are rendered again at the final size (sharp text).
+        let zoomAnchor = null;
     c.preview = z => {
-      if (!zooming) { zooming = true; const p = calc(); c.page = p.location; c.frac = p.frac; }
+      if (!zooming) {
+        zooming = true;
+        const p = calc();
+        c.page = p.location;
+        c.frac = p.frac;
+        zoomAnchor = pdfFocal(); // Запоминаем точку между пальцами ОДИН раз в начале жеста
+      }
+      const f = zoomAnchor || pdfFocal();
       inner.style.willChange = 'transform';
-      inner.style.transformOrigin = (wrap.scrollLeft + wrap.clientWidth / 2) + 'px ' + (wrap.scrollTop + wrap.clientHeight / 2) + 'px';
+      inner.style.transformOrigin = f.cx + 'px ' + f.cy + 'px';
       inner.style.transform = 'scale(' + (z / zoomBuilt) + ')';
     };
     c.commit = () => {
       if (cur !== c) return;
-      const fx = inner.scrollWidth ? (wrap.scrollLeft + wrap.clientWidth / 2) / inner.scrollWidth : 0.5;
-      clearSel(); build(c.page, c.frac, fx).catch(console.warn);
+      const k = Display.get().bookZoom / zoomBuilt;
+      const f = zoomAnchor || pdfFocal();
+      zoomAnchor = null; // Сбрасываем якорь после завершения зума
+      clearSel();
+      build(c.page, c.frac, f, k).catch(console.warn);
     };
+
+
     attach(wrap, { signal: c.ac.signal, scroller: () => wrap });
-    attachPinch(wrap, c.ac.signal);
+    attachPinch(wrap, c.ac.signal, { focal: setPinchFocal, focalDone: clearPinchFocal });
     await build(c.page, c.frac);
     // Re-apply the saved page after the browser has finished laying out the scroller (rotation / font metrics can
     // otherwise reset scrollTop to 0 before the first paint). Never fights a real user gesture.
     if (startPage > 1 || startFrac > 0) {
-      const applyRestore = () => {
-        if (cur !== c || userMoved) return;
-        const box = inner.children[Math.min(N, Math.max(1, startPage)) - 1];
-        if (!box) return;
-        wrap.scrollTop = Math.max(0, box.offsetTop + startFrac * box.offsetHeight - wrap.clientHeight * 0.3);
-        sync();
-      };
-      requestAnimationFrame(() => { applyRestore(); setTimeout(applyRestore, 120); });
-    }
+      requestAnimationFrame(() => { applyRestore(); setTimeout(applyRestore, 120); setTimeout(applyRestore, 400); });
+      setTimeout(() => { settling = false; }, 900);
+    } else settling = false;
     return N;
   }
 
@@ -570,9 +707,33 @@ const Reader = (() => {
     };
     c.applyEpubFont();
     c.relayout = () => { try { rend.resize(); } catch (e) {} };
-    // Smooth zoom: scale the rendered book with a transform while pinching, re-flow once at the end
-    c.preview = z => { eWrap.style.willChange = 'transform'; eWrap.style.transformOrigin = '50% 50%'; eWrap.style.transform = 'scale(' + (z / c.epubZoom) + ')'; };
-    c.commit = () => { c.applyEpubFont(); eWrap.style.willChange = ''; };
+    // Smooth zoom: scale the rendered book with a transform while pinching — around the pinch midpoint, so the
+    let epubAnchorCfi = null, epubOrigin = null;
+    c.preview = z => {
+      if (!epubAnchorCfi) {
+        const s = c.snap();
+        epubAnchorCfi = s && s.cfi; // Запоминаем текущую строчку текста до начала зума
+        const r = eWrap.getBoundingClientRect();
+        epubOrigin = pinchFocal
+          ? Math.round(pinchFocal.x - r.left) + 'px ' + Math.round(pinchFocal.y - r.top) + 'px'
+          : '50% 50%';
+      }
+      eWrap.style.willChange = 'transform';
+      eWrap.style.transformOrigin = epubOrigin;
+      eWrap.style.transform = 'scale(' + (z / c.epubZoom) + ')';
+    };
+    c.commit = () => {
+      c.applyEpubFont();
+      eWrap.style.willChange = '';
+      epubOrigin = null;
+      if (epubAnchorCfi) {
+        const target = epubAnchorCfi;
+        epubAnchorCfi = null;
+        try { rend.display(target); } catch (e) {} // Возвращаем экран ровно к той же строчке после смены шрифта
+      }
+    };
+
+
     /** Character-level CFI of the text at the top of the viewport (scrolled flow); more exact than the paragraph-level start CFI. */
     c.exactCfi = () => {
       if (paged) return null;
@@ -582,8 +743,13 @@ const Reader = (() => {
           const fe = ct.document.defaultView.frameElement; if (!fe) continue;
           const fr = fe.getBoundingClientRect(), y = cr.top - fr.top + 6;
           if (y < 0 || y > fr.height) continue;
-          const rg = ct.document.caretRangeFromPoint ? ct.document.caretRangeFromPoint(12, y) : null;
-          if (rg && rg.startContainer && rg.startContainer.nodeType === 3) return ct.cfiFromRange(rg);
+          // Probe several points across the first line: a leading margin / floated image must not defeat the
+          // exact anchor (the fallback would only restore a near position, not the exact one).
+          const xs = [12, Math.round(fr.width * 0.3), Math.round(fr.width * 0.55), Math.round(fr.width * 0.8)];
+          for (const x of xs) {
+            const rg = caretRange(ct.document, x, y) || caretRange(ct.document, x, Math.min(fr.height - 4, y + 28));
+            if (rg && rg.startContainer && rg.startContainer.nodeType === 3) return ct.cfiFromRange(rg);
+          }
         }
       } catch (e) {}
       return null;
@@ -632,11 +798,13 @@ const Reader = (() => {
             const el = doc.getElementById(id) || doc.querySelector('[name="' + id.replace(/"/g, '\\"') + '"]');
             if (!el) continue;
             if (paged) { el.scrollIntoView({ block: 'start' }); return; }
-            const fe = doc.defaultView.frameElement, cont = rend.manager && rend.manager.container;
-            if (fe && cont) {
-              const docTop = (doc.scrollingElement || doc.documentElement).scrollTop || 0;
-              cont.scrollTop = Math.max(0, fe.offsetTop + el.getBoundingClientRect().top + docTop - 8);
-            } else el.scrollIntoView({ block: 'start' });
+            const cont = rend.manager && rend.manager.container;
+            if (!cont) { el.scrollIntoView({ block: 'start' }); return; }
+            // Exact at any manager DOM nesting: the element's top edge goes 8px below the container's top edge.
+            // (iframe-local rects translate 1:1 into main-document coordinates via the frame rect.)
+            const cr = cont.getBoundingClientRect(), er = el.getBoundingClientRect();
+            const fe = doc.defaultView.frameElement, fr = fe.getBoundingClientRect();
+            cont.scrollTop = Math.max(0, cont.scrollTop + (fr.top + er.top - cr.top) - 8);
             return;
           } catch (e) {}
         }
@@ -645,6 +813,7 @@ const Reader = (() => {
         if (!frag) return;
         setTimeout(scrollFragment, 30);
         setTimeout(scrollFragment, 250);
+        setTimeout(scrollFragment, 600);   // one more retry: heavy sections finish laying out late
       }).catch(() => {});
     };
 
@@ -656,9 +825,23 @@ const Reader = (() => {
       d.documentElement.style.touchAction = paged ? 'pan-y' : 'pan-x pan-y';
       applyMarks(d.body);
       attach(d.body, { signal: c.ac.signal, onSwipe: paged ? s => (s > 0 ? rend.next() : rend.prev()) : null, scroller: () => (paged ? null : rend.manager.container) });
-      attachPinch(d.body, c.ac.signal);
+      attachPinch(d.body, c.ac.signal, { focal: setPinchFocal, focalDone: clearPinchFocal });
       if (paged) d.addEventListener('keydown', key);
-      d.addEventListener('scroll', clearSel, { passive: true });
+      // Scrolling INSIDE a section fires no 'relocated': save the exact character-level CFI (debounced) so even
+      // a hard kill of the app restores the exact line, not just the last section / paragraph boundary.
+      d.addEventListener('scroll', () => {
+        clearSel();
+        if (paged) return;
+        clearTimeout(c._scrollSave);
+        c._scrollSave = setTimeout(() => {
+          if (cur !== c || !prog) return;
+          try {
+            const l = rend.currentLocation && rend.currentLocation(), s = l && l.start;
+            const pc = s ? (book.locations && book.locations.length() ? book.locations.percentageFromCfi(s.cfi) : s.percentage || 0) : 0;
+            prog({ percentage: pc, cfi: c.exactCfi() || (s && s.cfi) });
+          } catch (e) {}
+        }, 500);
+      }, { passive: true });
     });
 
     rend.on('relocated', l => {
@@ -671,16 +854,23 @@ const Reader = (() => {
     try { await rend.display(cfi || undefined); }
     catch (e) { console.warn('[epub] display(cfi) failed, retrying from start', e); await rend.display(); }
 
-    // Locations for progress % — do NOT await this before display, it's slow.
-    book.ready.then(() => book.locations.generate(1600)).catch(() => {}).then(() => {
-      // Locations finished (pageInfo total switches from percent-mode to the location count):
-      // re-emit the position so the progress panel re-syncs its slider and counter.
-      if (cur !== c || !prog) return;
-      try {
-        const l = rend.currentLocation && rend.currentLocation(), s = l && l.start;
-        if (s) prog({ percentage: (book.locations.length() ? book.locations.percentageFromCfi(s.cfi) : s.percentage) || 0, cfi: c.exactCfi() || s.cfi });
-      } catch (e) {}
-    });
+    // Locations for progress % — do NOT await this before display, it's slow. Delayed further: generating
+    // locations of a heavy book right after opening competes with the first render (that was the freeze).
+    setTimeout(() => {
+      if (cur !== c || !book || !book.ready) return;
+      book.ready.then(() => {
+        if (cur !== c || !book.locations) return;
+        return book.locations.generate(1600);
+      }).catch(() => {}).then(() => {
+        // Locations finished (pageInfo total switches from percent-mode to the location count):
+        // re-emit the position so the progress panel re-syncs its slider and counter.
+        if (cur !== c || !prog || !book.locations) return;
+        try {
+          const l = rend.currentLocation && rend.currentLocation(), s = l && l.start;
+          if (s) prog({ percentage: (book.locations.length() ? book.locations.percentageFromCfi(s.cfi) : s.percentage) || 0, cfi: c.exactCfi() || s.cfi });
+        } catch (e) {}
+      });
+    }, 2500);
   }
 
   // ===================== FB2 / TXT / MD / DOCX =====================
@@ -906,13 +1096,19 @@ const Reader = (() => {
   function applyDisplay(changed, opts) {
     if (!cur || !changed || !changed.bookZoom) return;
     const c = cur;
-    if (opts && opts.live) {                       // pinch / slider drag: instant preview now, one sharp re-render when it settles
+    if (opts && opts.live) {
       if (c.preview) c.preview(Display.get().bookZoom);
-      clearTimeout(zt); zt = setTimeout(() => { if (cur === c && c.commit) c.commit(); }, 350);
-    } else {                                       // gesture ended / button / reset: commit immediately
-      clearTimeout(zt); if (c.commit) c.commit();
+      // Если это пинч (pinchFocal задан) — не перерисовываем до отпускания пальцев!
+      if (!pinchFocal) {
+        clearTimeout(zt);
+        zt = setTimeout(() => { if (cur === c && c.commit) c.commit(); }, 300);
+      }
+    } else {
+      clearTimeout(zt);
+      if (c.commit) c.commit();
     }
   }
+
   if (typeof Display !== 'undefined') Display.onChange((s, changed, opts) => applyDisplay(changed, opts));
 
   // ===================== Table of contents =====================
@@ -984,10 +1180,18 @@ const Reader = (() => {
     ['pdfWrap', 'epubWrap', 'textWrap'].forEach(i => { $(i).hidden = true; });
     const pr = p || {}, wrapId = { pdf: 'pdfWrap', epub: 'epubWrap' }[book.format] || 'textWrap';
     $(wrapId).hidden = false;
-    // Any change of the book area (rotation, horizontal margin, window resize) re-lays the book out
+    // Any change of the book area (rotation, horizontal margin, window resize) re-lays the book out.
+    // The Android URL bar collapsing/expanding also resizes the stage slightly: re-flowing a heavy book on
+    // every such tick is what made EPUBs jitter while scrolling — only a real size change re-lays it out.
     const stage = $('bookStage');
     if (stage && window.ResizeObserver) {
-      c.ro = new ResizeObserver(() => { clearTimeout(c.rt); c.rt = setTimeout(() => { if (cur === c && c.relayout) c.relayout(); }, 150); });
+      let sw = 0, sh = 0;
+      c.ro = new ResizeObserver(() => {
+        const w = stage.clientWidth, h = stage.clientHeight;
+        if (sw && Math.abs(w - sw) < 1 && Math.abs(h - sh) < 90) { sw = w; sh = h; return; }
+        sw = w; sh = h;
+        clearTimeout(c.rt); c.rt = setTimeout(() => { if (cur === c && c.relayout) c.relayout(); }, 150);
+      });
       c.ro.observe(stage);
     }
     if (book.format === 'pdf') await openPDF(buf, pr, onProgress, c);
@@ -999,6 +1203,7 @@ const Reader = (() => {
 
   function close() {
     clearSel();
+    pinchFocal = null;
     if (!cur) return;
     const c = cur; cur = null; seq++;
     c.ac.abort();

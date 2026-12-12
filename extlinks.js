@@ -85,9 +85,12 @@
     { id: 'colordict', group: 'app', label: 'ColorDict',
       web: PLAY('com.socialnmobile.colordict'),
       urls: { android: colordict('com.socialnmobile.colordict') } },
-    // generic: resolves to whichever installed app answers the ColorDict API (no package pinned)
+    // generic: resolves to whichever installed app answers the ColorDict API (no package pinned).
+    // The intent carries a browser fallback (Wiktionary) so a device WITHOUT such an app still lands on a web
+    // dictionary instead of Chrome's "scheme does not have a registered handler" dead end.
     { id: 'stardict', group: 'app', label: 'StarDict / ColorDict API',
-      urls: { android: 'intent://search/#Intent;action=' + CD_ACTION + ';S.EXTRA_QUERY={word};end' } },
+      web: 'https://en.wiktionary.org/wiki/{word}',
+      urls: { android: 'intent://search/#Intent;action=' + CD_ACTION + ';S.EXTRA_QUERY={word};S.browser_fallback_url={@web};end' } },
     { id: 'mdict', group: 'app', label: 'MDict',
       web: 'https://www.mdict.cn/',
       urls: { android: 'mdict://mdict.cn/search?text={word}', ios: 'mdict://mdict.cn/search?text={word}', desktop: 'mdict://mdict.cn/search?text={word}' } },
@@ -121,7 +124,8 @@
   /**
    * cfg: { preset: '<id>' | 'custom' | '', custom: 'url template' } (or a legacy plain string = custom template).
    *      A NON-EMPTY `custom` template always wins over the preset (Settings → Dictionaries & translators).
-   * ctx: { word, from, to, nameOf(code) -> English name, platform? }
+   * ctx: { word, from, to, nameOf(code) -> English name, platform?, web? }
+   *      ctx.web = true forces the standard https:// web page (online services never launch a native intent).
    * → { url } or { error: 'notConfigured' | 'unsupported' }
    */
   function build(kind, cfg, ctx) {
@@ -130,6 +134,7 @@
     if (!cfg) return { error: 'notConfigured' };
     var tpl, fb = '';
     var custom = typeof cfg.custom === 'string' ? cfg.custom.trim() : '';
+    var forceWeb = !!(ctx && ctx.web);
     if (custom) {
       tpl = custom;                                  // user-edited template (dictionary management block)
     } else if (cfg.preset && cfg.preset !== 'custom') {
@@ -138,6 +143,8 @@
       var pf = ctx.platform || platform();
       tpl = p.urls[pf] || p.urls.web;
       if (!tpl) return { error: 'unsupported' };
+      // intent:// only works on Android; an online request (or a non-Android device) always uses the https:// page
+      if (tpl && /^intent:/i.test(tpl) && (forceWeb || pf !== 'android')) tpl = p.urls.web || tpl;
       fb = p.web || p.urls.web || '';
     } else {
       return { error: 'notConfigured' };
@@ -161,9 +168,9 @@
   function open(url) {
     if (/^https?:/i.test(url)) {
       var w = window.open(url, '_blank', 'noopener');
-      if (!w) window.location.href = url;
+      if (!w) window.location.href = url;           // popup blocker: navigate in this tab instead
     } else {
-      window.location.href = url;
+      window.location.href = url;                   // intent:// carries S.browser_fallback_url for the no-app case
     }
   }
 

@@ -2,7 +2,7 @@
    addBookmark, listBookmarks, removeBookmark, getSetting, setSetting, enforcePersistentStorage, saveBookCover, setBookFavorite,
    Reader, Quiz, I18N, UI, Display, Backup, ExtLinks, DictCore,
    addWord, listWords, listWordsForBook, deleteWord, updateWordSrs, addLookup, listLookups,
-   listLanguages, getLanguage, addLanguage, updateLanguage, deleteLanguage, getDictionaryMeta,
+   listLanguages, getLanguage, addLanguage, updateLanguage, deleteLanguage, getDictionaryMeta, invalidateDictCache,
    lookupWord, lookupEntries, storageEstimate, LANGUAGES, languageEnglishName, languageFlag, languageLabel, sortLanguageCodes */
 
 (function () {
@@ -98,6 +98,7 @@
     wakeLock: null,
     currentLangCode: 'en',
     selection: null,
+    barsShown: false,
     marks: { vocab: new Map(), looked: new Set() },
     dictBookId: null,
     // quiz
@@ -158,7 +159,8 @@
       ['wordSortKey', 'createdAt'], ['wordSortDir', -1],
       ['glossOn', true], ['glossSize', 55], ['glossColor', 'amber'], ['lookColor', 'blue'], ['vocabColor', 'amber'],
       ['newPerSession', 10], ['studyLang', ''], ['nativeLang', ''],
-      ['tapZone', 'center'], ['tapZoneSize', 30]
+      ['tapZone', 'center'], ['tapZoneSize', 30],
+      ['lastBookId', null]
     ];
 
     Promise.all(KEYS.map(function (k) { return getSetting(k[0], k[1]); })).then(function (arr) {
@@ -184,6 +186,7 @@
       if (!s.nativeLang) setSetting('nativeLang', state.settings.nativeLang);
       state.settings.tapZone = ['center', 'topbot', 'sides'].indexOf(s.tapZone) > -1 ? s.tapZone : 'center';
       state.settings.tapZoneSize = clampNum(s.tapZoneSize, 10, 60, 30);
+      state.lastBookId = s.lastBookId ? Number(s.lastBookId) : null;
       state.viewMode = s.viewMode === 'list' ? 'list' : 'large'; // the old "small" grid no longer exists
       state.sortKey = s.sortKey === 'title' ? 'title' : 'addedAt';
       state.sortDir = Number(s.sortDir) === 1 ? 1 : -1;
@@ -300,8 +303,20 @@
       document.documentElement.style.setProperty('--app-height', Math.round(h) + 'px');
       updateScrollbar(state.pendingProgress ? state.pendingProgress.percentage : 0);
     };
+    var probe = function () {
+      return {
+        w: window.innerWidth,
+        h: (window.visualViewport && window.visualViewport.height) || window.innerHeight || 0
+      };
+    };
+    var last = probe();
     var relayout = function () {
       apply();
+      var s = probe();
+      // The Android URL bar collapsing/expanding changes the visible viewport a little: that is NOT a book
+      // re-layout (re-flowing on every such tick is what made heavy EPUBs jitter and jump while scrolling).
+      if (Math.abs(s.w - last.w) < 1 && Math.abs(s.h - last.h) < 70) return;
+      last = s;
       clearTimeout(state.viewportTimer);
       state.viewportTimer = setTimeout(function () {
         if (typeof Reader.relayout === 'function') Reader.relayout();
@@ -461,7 +476,26 @@
       b.classList.toggle('active', b.getAttribute('data-tab') === name);
     });
     document.body.setAttribute('data-active-tab', name);
-    if (name === 'read' && state.openBookId) { Display.enterReader(); updateProgressUI(); } else Display.leaveReader();
+        if (name === 'read') {
+      if (state.openBookId) {
+        Display.enterReader();
+        updateProgressUI();
+      } else {
+        // Если книга сейчас не открыта — ищем последнюю открытую (или самую свежую из библиотеки)
+        listBooks().then(function (books) {
+          if (state.tab !== 'read' || state.openBookId) return;
+          var target = books.filter(function (b) { return b.id === state.lastBookId; })[0];
+          if (!target && books.length) {
+            books.sort(function (a, b) { return (b.addedAt || 0) - (a.addedAt || 0); });
+            target = books[0];
+          }
+          if (target) openReader(target.id);
+        });
+      }
+    } else {
+      Display.leaveReader();
+    }
+
     if (name !== 'read') { Reader.clearSelection(); closeDictSheet(); closeTocSheet(); closeReaderPanels(); }
     if (name !== 'quiz') { var bm = $('bookMenu'); if (bm) bm.hidden = true; }
     if (name === 'library') refreshLibrary();
@@ -668,18 +702,25 @@
       hideTapHint();
       if (Date.now() - (state.lastSelClearAt || 0) < 450) return;      // this tap only dismissed a selection
       if (inTapZone(pt)) { toggleProgress(); return; }
-      if ($('bottomProg').classList.contains('open') || $('settingsPop').classList.contains('open')) closeReaderPanels();
+      if (state.barsShown) closeReaderPanels();                        // the reading chrome is ONE unit: dismiss it all
     });
 
     if (pop) {
-      pop.addEventListener('pointerdown', function (e) { e.preventDefault(); }); // keep selection alive until the click
-      pop.addEventListener('click', function (e) {
-        var btn = e.target.closest('.sel-btn');
+      // Keep the selection alive while tapping the popup. preventDefault() on pointerdown would swallow the
+      // subsequent click on iOS Safari (dead buttons on mobile); only the propagation is stopped, and the
+      // activation handles touch/pen (pointerup) and mouse (click) itself — never both for one tap.
+      pop.addEventListener('pointerdown', function (e) { e.stopPropagation(); });
+      var acted = 0;
+      var act = function (e) {
+        var btn = e.target && e.target.closest ? e.target.closest('.sel-btn') : null;
         if (!btn) return;
         var s = state.selection;
+        if (!s) { pop.hidden = true; return; }        // stale popup (book reopened / selection lost): just dismiss it
         Reader.clearSelection();
         handleSelectionAction(btn.getAttribute('data-action'), s);
-      });
+      };
+      pop.addEventListener('pointerup', function (e) { if (e.pointerType === 'mouse') return; acted = Date.now(); act(e); });
+      pop.addEventListener('click', function (e) { if (Date.now() - acted < 400) return; act(e); });
     }
     // Outside press (toolbar, nav, anywhere but the reader body / popup) and Esc / resize dismiss the popup
     document.addEventListener('pointerdown', function (e) {
@@ -733,9 +774,19 @@
     }
     trackLookup(sel);
     getLanguage(lang).then(function (l) {
-      var cfg = langCfgForKind(l, kind);
-      var r = ExtLinks.build(kind === 'dict' ? 'dict' : 'translator', cfg, {
-        word: sel.text, from: lang, to: to, nameOf: languageEnglishName
+      // A service of the requested kind wins; when none is configured the other kind's service is used instead —
+      // e.g. "External dictionary" with only Yandex Translate configured opens the Yandex WEB page for the word
+      // instead of erroring with "Not configured for this language".
+      var cfg = langCfgForKind(l, kind), buildKind = kind;
+      if (!cfg) {
+        var alt = langCfgForKind(l, kind === 'dict' ? 'translator' : 'dict');
+        if (alt) { cfg = alt; buildKind = kind === 'dict' ? 'translator' : 'dict'; }
+      }
+      // An online (web-row) service always opens its standard https:// URL in the browser; only an explicitly
+      // chosen external APP launches a native intent:// (which carries its own browser fallback).
+      var web = !!(cfg && typeof cfg === 'object' && cfg.via === 'web');
+      var r = ExtLinks.build(buildKind === 'dict' ? 'dict' : 'translator', cfg, {
+        word: sel.text, from: lang, to: to, nameOf: languageEnglishName, web: web
       });
       if (r.error === 'unsupported') { UI.toast(I18N.t('platformUnsupported'), 'warn'); return; }
       if (r.error) { UI.toast(I18N.t('notConfigured'), 'warn'); return; }
@@ -856,10 +907,18 @@
     if (st === 'error') $('readerErrorMsg').textContent = msg || '';
   }
 
+  /** Hard reset of the selection popup + selection state (on book open / close / format switch). */
+  function resetSelPopup() {
+    var pop = $('selPopup'); if (pop) { pop.hidden = true; pop.style.left = ''; pop.style.top = ''; }
+    state.selection = null;
+    state.lastSelClearAt = 0;
+  }
+
   function openReader(bookId) {
     var id = Number(bookId);
     state.openBookId = id;
     state.lastBookId = id;
+    setSetting('lastBookId', id); // Запоминаем последнюю книгу даже после перезапуска PWA
     state.pendingProgress = null;
     state.lastLSKey = null;
     state.openBookTitle = '';
@@ -868,6 +927,7 @@
     var rbar = $('rscroll'); if (rbar) rbar.hidden = false;
     closeReaderPanels();
     hideTapHint();
+    resetSelPopup();                                  // no selection popup left over from the previous book
     resetProgressUI();
     showTab('read');
     setReaderState('loading');
@@ -928,6 +988,7 @@
     flushProgress();                             // Back button: save before closing
     hideTapHint();
     Reader.close();
+    resetSelPopup();                             // the popup must never survive into the library / next open
     setReaderState('ok');
     closeReaderPanels();
     closeDictSheet();
@@ -942,17 +1003,29 @@
     document.getElementById('noOpenBook').hidden = false;
     if (state.wakeLock) { try { state.wakeLock.release(); } catch (e) {} state.wakeLock = null; }
     Display.leaveReader();
-    refreshLibrary();
+    showTab('library');                          // Переключаем экран на полку книг (Bookshelf)
   }
 
+
   // ===================== READER PANELS: settings-pop & bottom-progress =====================
+  /**
+   * Reading chrome = top bar + bottom progress panel; they toggle TOGETHER, driven by the active tap zone.
+   * While reading, the top bar is hidden by default (immersive reading; the book area grows to full height).
+   */
+  function setBars(on) {
+    state.barsShown = !!on;
+    var root = $('readerRoot'); if (root) root.classList.toggle('bars-off', !on);
+  }
+
   /** Display / zoom settings panel. Opens only from the top-bar button; mutually exclusive with the progress panel. */
   function toggleSettings() {
     var sp = $('settingsPop'); if (!sp) return;
     var isOpening = !sp.classList.contains('open');
     sp.classList.toggle('open', isOpening);
-    if (isOpening) { var bp = $('bottomProg'); if (bp) bp.classList.remove('open'); }
-    else closeAllDDs();                                 // force-close all nested dropdowns when the panel closes
+    if (isOpening) {
+      var bp = $('bottomProg'); if (bp) bp.classList.remove('open');
+      setBars(true);                                 // opened from the top-bar button: the top bar must be visible
+    } else closeAllDDs();                                 // force-close all nested dropdowns when the panel closes
     var b = $('rsettingsBtn'); if (b) b.setAttribute('aria-expanded', String(isOpening));
   }
 
@@ -961,6 +1034,7 @@
     var bp = $('bottomProg'); if (!bp) return;
     var isOpening = !bp.classList.contains('open');
     bp.classList.toggle('open', isOpening);
+    setBars(isOpening);                              // the top bar toggles together with the bottom menu
     if (isOpening) {
       var sp = $('settingsPop'); if (sp) sp.classList.remove('open');
       var b = $('rsettingsBtn'); if (b) b.setAttribute('aria-expanded', 'false');
@@ -972,6 +1046,7 @@
     var sp = $('settingsPop'), bp = $('bottomProg');
     if (sp && sp.classList.contains('open')) sp.classList.remove('open');
     if (bp && bp.classList.contains('open')) bp.classList.remove('open');
+    setBars(false);
     var b = $('rsettingsBtn'); if (b) b.setAttribute('aria-expanded', 'false');
     closeAllDDs();
   }
@@ -1146,36 +1221,49 @@
 
   // ---- Tap zones: which screen area toggles the progress panel ----
   function tapZoneRects() {
-    var W = window.innerWidth, H = window.innerHeight;
+    // Берём реальные размеры повёрнутого приложения (body), а не портретного окна браузера
+    var W = document.body.clientWidth || window.innerWidth;
+    var H = document.body.clientHeight || window.innerHeight;
     var s = Math.min(60, Math.max(10, Number(state.settings.tapZoneSize) || 30)) / 100;
     var z = state.settings.tapZone || 'center';
     if (z === 'topbot') return [{ left: 0, top: 0, width: W, height: H * s }, { left: 0, top: H * (1 - s), width: W, height: H * s }];
     if (z === 'sides') return [{ left: 0, top: 0, width: W * s, height: H }, { left: W * (1 - s), top: 0, width: W * s, height: H }];
     return [{ left: (W - W * s) / 2, top: (H - H * s) / 2, width: W * s, height: H * s }];
   }
+
   function inTapZone(pt) {
     if (!pt) return false;
     return tapZoneRects().some(function (r) {
       return pt.x >= r.left && pt.x <= r.left + r.width && pt.y >= r.top && pt.y <= r.top + r.height;
     });
   }
+
   /** Shows the active tap zone; fades out smoothly after ~1.3 s (or instantly on the first touch). */
   function showTapHint() {
     var host = $('tapHint'); if (!host || !state.openBookId) return;
-    clearTimeout(state.tapHintTimer);                    // never stack timers
-    host.hidden = false;                                 // unhide first: a display:none host has no box to measure against
+    clearTimeout(state.tapHintTimer);
+    host.hidden = false;
     host.classList.remove('fade');
-    var hb = host.getBoundingClientRect();               // the hint lives inside #rbody (below the top bar)
+
+    // Смещение #rbody внутри приложения в локальных (не экранных!) координатах:
+    // верхняя панель .rtb занимает offsetTop, нижняя .bnav — остаток снизу
+    var rbody = $('rbody');
+    var offsetTop = rbody ? rbody.offsetTop : 0;
+    var hostH = host.clientHeight || (document.body.clientHeight - offsetTop);
+
     host.textContent = '';
     tapZoneRects().forEach(function (r) {
       var b = document.createElement('div');
       b.className = 'tap-hint-box';
-      b.style.left = (r.left - hb.left) + 'px'; b.style.top = (r.top - hb.top) + 'px';
-      b.style.width = r.width + 'px'; b.style.height = Math.max(0, Math.min(r.height, hb.height)) + 'px';
+      b.style.left = r.left + 'px';
+      b.style.top = (r.top - offsetTop) + 'px';
+      b.style.width = r.width + 'px';
+      b.style.height = Math.max(0, Math.min(r.height, hostH)) + 'px';
       host.appendChild(b);
     });
     state.tapHintTimer = setTimeout(fadeTapHint, 1300);
   }
+
   function fadeTapHint() {
     var host = $('tapHint'); if (!host || host.hidden) return;
     host.classList.add('fade');
@@ -1460,7 +1548,7 @@
       var b = document.createElement('button');
       b.type = 'button'; b.className = 'dd-item'; b.setAttribute('role', 'menuitem');
       b.setAttribute('data-lang', l[0]);
-      b.textContent = languageLabel(l[0]) + (have[l[0]] ? ' ✓' : '');
+      b.innerHTML = languageFlagHtml(l[0]) + '<span>' + esc(languageEnglishName(l[0])) + (have[l[0]] ? ' ✓' : '') + '</span>';
       b.addEventListener('click', function () { setBookLangDD(l[0]); });
       menu.appendChild(b);
     });
@@ -1470,20 +1558,25 @@
       var x = document.createElement('button');
       x.type = 'button'; x.className = 'dd-item'; x.setAttribute('role', 'menuitem');
       x.setAttribute('data-lang', cur);
-      x.textContent = languageName(cur);
+      x.innerHTML = languageFlagHtml(cur) + '<span>' + esc(languageEnglishName(cur)) + '</span>';
       x.addEventListener('click', function () { setBookLangDD(cur); });
       menu.appendChild(x);
     }
     updateLangMenuUI();
   }
 
+
   function updateLangMenuUI() {
     var cur = state.currentLangCode || 'en';
     document.querySelectorAll('#spLangMenu .dd-item').forEach(function (b) {
       b.classList.toggle('active', b.getAttribute('data-lang') === cur);
     });
-    var chip = $('spLangCode'); if (chip) chip.textContent = cur.toUpperCase();
+    var chip = $('spLangCode');
+    if (chip) {
+      chip.innerHTML = languageFlagHtml(cur) + '<span>' + esc(languageEnglishName(cur)) + '</span>';
+    }
   }
+
 
   /** Picks the source language of the open book (dictionary + translation pair follow at once). */
   function setBookLangDD(code) {
@@ -1495,11 +1588,16 @@
 
   function renderNativeSelect() {
     var sel = $('setNative'); if (!sel) return;
+    var codes = LANGUAGES.map(function (l) { return l[0]; });
     sel.textContent = '';
-    LANGUAGES.forEach(function (l) {
-      var o = document.createElement('option'); o.value = l[0]; o.textContent = languageLabel(l[0]) + ' (' + l[0] + ')'; sel.appendChild(o);
+    codes.forEach(function (code) {
+      var o = document.createElement('option');
+      o.value = code;
+      o.textContent = languageEnglishName(code);
+      sel.appendChild(o);
     });
     sel.value = nativeCode();
+    mountLangPicker(sel, codes, nativeCode(), function () { renderNativeSelect(); });
     updateLangRows();
   }
 
@@ -1701,17 +1799,63 @@ function bindSettingsEvents() {
   function renderLangSelect() {
     var sel = document.getElementById('setLang');
     if (!sel) return;
+    var codes = sortLanguageCodes(I18N.list());
     sel.innerHTML = '';
-    // interface languages: same shared order + flag as every other language list
-    sortLanguageCodes(I18N.list()).forEach(function (code) {
+    codes.forEach(function (code) {
       var opt = document.createElement('option');
       opt.value = code;
-      opt.textContent = languageLabel(code) + ' (' + code.toUpperCase() + ')';
+      opt.textContent = languageEnglishName(code);
       opt.lang = code;
       if (code === state.settings.lang) opt.selected = true;
       sel.appendChild(opt);
     });
+    mountLangPicker(sel, codes, state.settings.lang, function () { renderLangSelect(); });
     updateLangRows();
+  }
+
+  // Кастомный выпадающий список языков с графическим флагом и полным названием (без кода в скобках)
+  function mountLangPicker(selectEl, codes, currentCode, onPick) {
+    if (!selectEl) return;
+    selectEl.hidden = true;
+    var wrap = selectEl.previousElementSibling;
+    if (!wrap || !wrap.classList.contains('lang-picker')) {
+      wrap = document.createElement('div');
+      wrap.className = 'lang-picker';
+      selectEl.parentNode.insertBefore(wrap, selectEl);
+    }
+    wrap.innerHTML =
+      '<button type="button" class="lang-picker-btn" aria-haspopup="listbox" aria-expanded="false">' +
+        languageFlagHtml(currentCode) +
+        '<span>' + esc(languageEnglishName(currentCode)) + '</span>' +
+        '<span class="colorsel-caret">▾</span>' +
+      '</button>' +
+      '<div class="lang-picker-menu" role="listbox" hidden></div>';
+
+    var btn = wrap.querySelector('.lang-picker-btn');
+    var menu = wrap.querySelector('.lang-picker-menu');
+
+    codes.forEach(function (code) {
+      var item = document.createElement('button');
+      item.type = 'button';
+      item.className = 'dd-item' + (code === currentCode ? ' active' : '');
+      item.innerHTML = languageFlagHtml(code) + '<span>' + esc(languageEnglishName(code)) + '</span>';
+      item.addEventListener('click', function () {
+        menu.hidden = true;
+        btn.setAttribute('aria-expanded', 'false');
+        selectEl.value = code;
+        selectEl.dispatchEvent(new Event('change'));
+        if (onPick) onPick(code);
+      });
+      menu.appendChild(item);
+    });
+
+    btn.addEventListener('click', function (e) {
+      e.stopPropagation();
+      var wasHidden = menu.hidden;
+      document.querySelectorAll('.lang-picker-menu').forEach(function (m) { m.hidden = true; });
+      menu.hidden = !wasHidden;
+      btn.setAttribute('aria-expanded', String(!menu.hidden));
+    });
   }
 
   function applyReadingMode() {
@@ -2326,6 +2470,7 @@ function bindSettingsEvents() {
         if (!dictFile) { window.__closeLangModal(); return; }
         return importDictionary(code, dictFile).then(function (r) {
           UI.toast(tf('dictImported', r.count, r.name), 'success', 5000);
+          if (typeof invalidateDictCache === 'function') invalidateDictCache();   // lookups may now find entries
           window.__closeLangModal(); refreshLanguages(); renderDictManage(); resolveStudyLang();
         });
       }).catch(function (err) { UI.toast(I18N.t('importError') + ': ' + err.message, 'error', 7000); });

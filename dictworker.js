@@ -9,7 +9,9 @@ importScripts('lib/dexie.min.js', 'lib/jszip.min.js', 'lib/fflate.js', 'dictcore
 try { importScripts('lib/xz-decompress.min.js'); } catch (e) { /* optional tier of the offline cache: only .tar.xz needs it */ }
 DictCore.setLibs({ fflate: self.fflate, JSZip: self.JSZip, xz: self['xz-decompress'] });
 
-var CHUNK = 2000;
+// Larger write batches = fewer IndexedDB transactions/commits while importing FreeDict/WikDict archives
+// (hundreds of thousands of rows). Still chunked so progress keeps flowing and terminate() stays immediate.
+var CHUNK = 5000;
 
 function post(stage, pct) { self.postMessage({ type: 'progress', stage: stage, pct: Math.round(pct) }); }
 

@@ -223,18 +223,30 @@ function deleteLanguage(id) {
         return db.dictionaries.where('langCode').equals(l.code).delete();
       });
     });
-  });
+  }).then(function (r) { invalidateDictCache(); return r; });
 }
 
 // ===================== DICTIONARIES (indexed; imported by dictworker.js) =====================
 function getDictionaryMeta(langCode) { return db.dictionaries.where('langCode').equals(langCode).first(); }
+
+/** Per-session cache of "a dictionary exists for this language" — one tiny table lookup once, then zero
+ *  IndexedDB round-trips on every word tap. Invalidated after an import (app.js) or a language delete. */
+var dictHasCache = {};
+function invalidateDictCache() { dictHasCache = {}; }
+function hasDictionary(lang) {
+  if (dictHasCache[lang]) return Promise.resolve(true);
+  return getDictionaryMeta(lang).then(function (d) {
+    if (d) dictHasCache[lang] = true;
+    return !!d;
+  });
+}
 
 function deleteDictionary(langCode) {
   return db.transaction('rw', db.dictionaries, db.dictEntries, function () {
     return db.dictEntries.where('lang').equals(langCode).delete().then(function () {
       return db.dictionaries.where('langCode').equals(langCode).delete();
     });
-  });
+  }).then(function (r) { invalidateDictCache(); return r; });
 }
 
 /**
@@ -262,7 +274,7 @@ function lookupEntries(langCode, word) {
     var fold = DictCore.norm(cands[i]).fold;
     return db.dictEntries.where('[lang+fold]').equals([lang, fold]).first().then(resolve).then(function (hit) { return hit || byFold(i + 1); });
   }
-  return db.dictEntries.where('lang').equals(lang).limit(1).count().then(function (n) { return n ? byKey(0) : null; });
+  return hasDictionary(lang).then(function (n) { return n ? byKey(0) : null; });
 }
 
 /** Short gloss (string) for pre-filling forms, or null when the word is unknown. */

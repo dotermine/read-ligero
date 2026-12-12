@@ -21,15 +21,22 @@
   var EDGE = /^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu;
   var MARKS = /\p{M}/gu;
 
-  /** key: lower-cased, NFC, unified apostrophes/dashes, trimmed. fold: key without diacritics (case + accent insensitive). */
+  /**
+   * key: lower-cased, NFC, unified apostrophes/dashes, trimmed. fold: key without diacritics (case + accent insensitive).
+   * ASCII fast path: FreeDict / WikDict headwords are overwhelmingly pure ASCII — skipping the Unicode passes
+   * (and the NFD fold, which is identical for ASCII) makes importing and looking up large dictionaries several
+   * times faster. norm() is the hottest function of the whole import pipeline.
+   */
   function norm(s) {
-    var k = String(s == null ? '' : s)
-      .normalize('NFC')
-      .replace(/[\u2018\u2019\u02BC\u0060\u00B4]/g, "'")
-      .replace(/[\u2010-\u2015\u2212]/g, '-')
-      .replace(/\s+/g, ' ')
-      .replace(EDGE, '')
-      .toLowerCase();
+    var k = String(s == null ? '' : s);
+    var ascii = !/[^\x00-\x7F]/.test(k);
+    if (!ascii) {
+      k = k.normalize('NFC')
+        .replace(/[\u2018\u2019\u02BC\u0060\u00B4]/g, "'")
+        .replace(/[\u2010-\u2015\u2212]/g, '-');
+    }
+    k = k.replace(/\s+/g, ' ').replace(EDGE, '').toLowerCase();
+    if (ascii) return { key: k, fold: k };            // no diacritics possible: fold === key
     var fold = k.normalize('NFD').replace(MARKS, '').replace(/\u00DF/g, 'ss').replace(/\u0131/g, 'i').normalize('NFC');
     return { key: k, fold: fold };
   }
