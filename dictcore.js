@@ -54,6 +54,44 @@
     return out;
   }
 
+  var LATIN = /^[a-z\u00C0-\u024F]+$/i, CJKRE = /[\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]/;
+  function undouble(s) { return s.length > 2 && s[s.length - 1] === s[s.length - 2] ? s.slice(0, -1) : s; }
+
+  /** Basic word forms (plural, -ed, -ing, -ly, comparative) tried only after exact / accent-folded lookups failed. */
+  function stems(k) {
+    var out = [], add = function (s) { if (s && s.length > 1 && s !== k && out.indexOf(s) < 0) out.push(s); }, b;
+    if (k.length < 4 || !LATIN.test(k)) return out;
+    if (/ies$/.test(k)) add(k.slice(0, -3) + 'y');
+    if (/s$/.test(k) && !/ss$/.test(k)) add(k.slice(0, -1));
+    if (/es$/.test(k)) add(k.slice(0, -2));
+    if (/ied$/.test(k)) add(k.slice(0, -3) + 'y');
+    if (/ed$/.test(k)) { add(k.slice(0, -1)); add(k.slice(0, -2)); add(undouble(k.slice(0, -2))); }
+    if (/ing$/.test(k)) { b = k.slice(0, -3); add(b); add(b + 'e'); add(undouble(b)); }
+    if (/ly$/.test(k)) add(k.slice(0, -2));
+    if (/ier$|iest$/.test(k)) add(k.replace(/ier$|iest$/, 'y'));
+    if (/(?:er|est)$/.test(k)) { b = k.replace(/(?:er|est)$/, ''); add(b); add(b + 'e'); add(undouble(b)); }
+    return out.slice(0, 10);
+  }
+
+  /** Longest-prefix fallback for unsegmented CJK text (+ dictionary forms of kana-inflected words). */
+  function cjkPrefixes(k) {
+    var out = [];
+    if (k.length < 2 || !CJKRE.test(k)) return out;
+    for (var n = k.length - 1, t = 0; n >= 1 && t < 6; n--, t++) {
+      out.push(k.slice(0, n));
+      if (n >= 2 && t < 3) { out.push(k.slice(0, n) + '\u308B'); out.push(k.slice(0, n) + '\u3044'); }
+    }
+    return out;
+  }
+
+  /** Lookup groups in priority order: exact variants → word forms → CJK prefixes. */
+  function candidateGroups(word) {
+    var g1 = candidates(word), groups = [g1];
+    if (!g1[0]) return [];
+    [stems(g1[0]), cjkPrefixes(g1[0])].forEach(function (g) { if (g.length) groups.push(g); });
+    return groups;
+  }
+
   // ===================== Text helpers =====================
   var ENT = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ', hellip: '…', ndash: '–', mdash: '—', laquo: '«', raquo: '»' };
   function decodeEntities(s) {
@@ -377,7 +415,7 @@
     throw new Error('gzip support (fflate) is not available');
   }
 
-  function xzDecompress(u8) {
+  function xzDecompress(u8, onStep) {
     var X = libs.xz;
     if (!X || !X.XzReadableStream) return Promise.reject(new Error('xz support is not available'));
     var src = new ReadableStream({ start: function (c) { c.enqueue(u8); c.close(); } });
@@ -389,7 +427,9 @@
           chunks.forEach(function (c) { out.set(c, p); p += c.length; });
           return out;
         }
-        chunks.push(r.value); len += r.value.length; return pump();
+        chunks.push(r.value); len += r.value.length;
+        if (onStep) onStep(1 - Math.exp(-len / 3e7));
+        return pump();
       });
     })();
   }
@@ -429,15 +469,16 @@
    * Unpacks any supported container to a flat [{ name, data }] list.
    * `hint` is the original file name (only used to name single-file results).
    */
-  function unpack(u8, hint) {
+  function unpack(u8, hint, onStep) {
     var kind = magic(u8);
     if (kind === 'zip') {
       if (!libs.JSZip) return Promise.reject(new Error('zip support (JSZip) is not available'));
       return libs.JSZip.loadAsync(u8).then(function (zip) {
         var list = [];
-        zip.forEach(function (path, f) { if (!f.dir) list.push(f); });
+        zip.forEach(function (path, f) { if (!f.dir && !isJunk(path) && wanted(path)) list.push(f); });
+        var done = 0;
         return list.reduce(function (p, f) {
-          return p.then(function (acc) { return f.async('uint8array').then(function (d) { acc.push({ name: f.name, data: d }); return acc; }); });
+          return p.then(function (acc) { return f.async('uint8array').then(function (d) { acc.push({ name: f.name, data: d }); if (onStep) onStep(++done / list.length); return acc; }); });
         }, Promise.resolve([])).then(function (flat) {
           // an archive inside the archive (e.g. zip → tar.xz) is unpacked as well
           return Promise.all(flat.map(function (f) {
@@ -447,7 +488,7 @@
         });
       });
     }
-    if (kind === 'xz') return xzDecompress(u8).then(function (d) { return unpack(d, hint && hint.replace(/\.xz$/i, '')); });
+    if (kind === 'xz') return xzDecompress(u8, onStep).then(function (d) { return unpack(d, hint && hint.replace(/\.xz$/i, '')); });
     if (kind === 'gz') {
       var d = gunzip(u8);
       if (isTar(d)) return Promise.resolve(untar(d));
@@ -463,6 +504,7 @@
     return (d[0] === 0x1F && d[1] === 0x8B) ? gunzip(d) : d;
   }
 
+  var wanted = function (n) { return !!kindOf(n) || /\.(tsv|tab|txt|csv|json|tar|xz|gz|tgz|zip)$/i.test(n); };
   var baseName = function (n) { return String(n).replace(/\\/g, '/').split('/').pop(); };
   var dirName = function (n) { n = String(n).replace(/\\/g, '/'); var i = n.lastIndexOf('/'); return i < 0 ? '' : n.slice(0, i); };
   /** Archive junk that must never be mistaken for dictionary files (macOS resource forks, hidden files). */
@@ -526,19 +568,20 @@
   }
 
   /** Whole pipeline for one picked file (bytes + name). The file name only matters as a hint for plain text files. */
-  function parseFile(u8, fileName, onProgress) {
+  function parseFile(u8, fileName, onProgress, onUnpack) {
     var name = String(fileName || 'dictionary');
     if (magic(u8) === 'plain') return Promise.resolve(textDictionary(u8, name));
-    return unpack(u8, name).then(function (list) { return entriesFromFiles(list, onProgress); });
+    return unpack(u8, name, onUnpack).then(function (list) { return entriesFromFiles(list, onProgress); });
   }
 
   // ===================== Rows =====================
   var MAX_DEF = 4000, MAX_PER_KEY = 8;
 
   /** Entries → compact, merged rows keyed by normalized headword (homographs share one row; synonyms use `ref`). */
-  function buildRows(lang, entries) {
+  function buildRows(lang, entries, onProgress) {
     var map = new Map(), refs = [];
     for (var i = 0; i < entries.length; i++) {
+      if (onProgress && i && i % 20000 === 0) onProgress(i / entries.length);
       var en = entries[i], n = norm(en.w);
       if (!n.key) continue;
       if (en.ref) { refs.push({ n: n, ref: norm(en.ref).key }); continue; }
@@ -567,7 +610,7 @@
   }
 
   var api = {
-    setLibs: setLibs, norm: norm, candidates: candidates, stripMarkup: stripMarkup,
+    setLibs: setLibs, norm: norm, candidates: candidates, candidateGroups: candidateGroups, stems: stems, stripMarkup: stripMarkup,
     parseTsv: parseTsv, parseLegacy: parseLegacy, parseStarDict: parseStarDict, parseIfo: parseIfo,
     untar: untar, unpack: unpack, parseFile: parseFile, entriesFromFiles: entriesFromFiles,
     buildRows: buildRows, shortGloss: shortGloss, magic: magic, decodeText: decodeText, minimizeText: minimizeText

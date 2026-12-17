@@ -1,4 +1,4 @@
-/* global pdfjsLib, ePub, saveBookCover, getBook, getBookFile, getProgress, Display */
+/* global pdfjsLib, ePub, saveBookCover, getBook, getBookFile, getProgress, getSetting, setSetting, Display */
 /**
  * Reader engine: PDF (pdf.js + self-built, pixel-aligned text layer), EPUB (epub.js), FB2/TXT.
  * Selection gestures use ONE Pointer-Events state machine for touch, pen and mouse:
@@ -14,7 +14,7 @@ const Reader = (() => {
   // CMaps + standard fonts are shipped locally (and precached by the service worker) so every PDF renders offline
   const PDF_ASSETS = { cMapUrl: 'lib/cmaps/', cMapPacked: true, standardFontDataUrl: 'lib/standard_fonts/' };
 
-  let lpMs = 500, mode = 'scroll', cur = null, seq = 0, sel = null, timer = 0, pinchFocal = null;
+  let lpMs = 500, mode = 'scroll', cur = null, seq = 0, sel = null, timer = 0, pinchFocal = null, popupOn = false;
   const cb = {}; // select / clear / blank callbacks
 
   const setLongPressDuration = ms => { lpMs = Math.max(200, Math.min(2000, Number(ms) || 500)); };
@@ -52,7 +52,17 @@ const Reader = (() => {
     for (const node of nodes) {
       const hits = []; let m; W.lastIndex = 0;
       while ((m = W.exec(node.data))) {
-        const raw = m[0], core = raw.replace(/^['’]+|['’]+$/g, ''), k = markKey(core);
+        const raw = m[0];
+        if (CJK.test(raw)) {
+          const SG = segFor();
+          if (SG) for (const g of SG.segment(raw)) {
+            if (!g.isWordLike) continue;
+            const kk = markKey(g.segment), iv = marks.vocab.has(kk);
+            if (kk && (iv || marks.looked.has(kk))) hits.push([m.index + g.index, m.index + g.index + g.segment.length, iv ? 'vocab' : 'look', iv ? marks.vocab.get(kk) : '']);
+          }
+          continue;
+        }
+        const core = raw.replace(/^['’]+|['’]+$/g, ''), k = markKey(core);
         if (!k) continue;
         const inVocab = marks.vocab.has(k);
         if (!inVocab && !marks.looked.has(k)) continue;
@@ -82,7 +92,22 @@ const Reader = (() => {
   }
 
   // ===================== Sentence / word parsing =====================
-  const SEG = typeof Intl !== 'undefined' && Intl.Segmenter ? new Intl.Segmenter(undefined, { granularity: 'word' }) : null;
+  let lang = ''; const segs = {};
+  const segFor = () => {
+    if (typeof Intl === 'undefined' || !Intl.Segmenter) return null;
+    const k = lang || '-';
+    if (!(k in segs)) { try { segs[k] = new Intl.Segmenter(lang || undefined, { granularity: 'word' }); } catch (e) { segs[k] = new Intl.Segmenter(undefined, { granularity: 'word' }); } }
+    return segs[k];
+  };
+  const setLanguage = l => { lang = String(l || '').toLowerCase().replace('_', '-'); };
+  const CJK = /[\u3040-\u30FF\u31F0-\u31FF\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]/, HAN = /[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]/, KATA = /[\u30A0-\u30FF\u31F0-\u31FF]/, HIRA = /[\u3040-\u309F]/;
+  /** Segmenter-less CJK fallback: katakana run · Han bigram · short hiragana run (never the whole paragraph). */
+  function cjkBounds(s, k) {
+    const c = s[k], run = re => { let a = k, b = k + 1; while (a > 0 && re.test(s[a - 1])) a--; while (b < s.length && re.test(s[b])) b++; return [a, b]; };
+    if (KATA.test(c)) return run(KATA);
+    if (HAN.test(c)) return k + 1 < s.length && HAN.test(s[k + 1]) ? [k, k + 2] : k > 0 && HAN.test(s[k - 1]) ? [k - 1, k + 1] : [k, k + 1];
+    const r = run(HIRA); return [Math.max(r[0], k - 2), Math.min(r[1], k + 3)];
+  }
   const ABBR = /^(?:mr|mrs|ms|dr|prof|sr|jr|st|vs|etc|e\.g|i\.e|fig|no|vol|inc|ltd|co|cf|al|approx|dept|est)$/i;
   const CLOSER = /["'»”’)\]]/;
 
@@ -91,10 +116,12 @@ const Reader = (() => {
     const lo = Math.max(0, i - 80), s = t.slice(lo, Math.min(t.length, i + 80)), p = i - lo, L = /[\p{L}\p{N}]/u;
     const k = p < s.length && L.test(s[p]) ? p : p > 0 && L.test(s[p - 1]) ? p - 1 : -1;
     if (k < 0) return null;
+    const SEG = segFor();
     if (SEG) {
       for (const g of SEG.segment(s)) if (k >= g.index && k < g.index + g.segment.length) return g.isWordLike ? [lo + g.index, lo + g.index + g.segment.length] : null;
       return null;
     }
+    if (CJK.test(s[k])) { const r = cjkBounds(s, k); return [lo + r[0], lo + r[1]]; }
     const W = /[\p{L}\p{M}\p{N}'’]/u; let a = k, b = k + 1;
     while (a > 0 && W.test(s[a - 1])) a--;
     while (b < s.length && W.test(s[b])) b++;
@@ -228,8 +255,19 @@ const Reader = (() => {
 
   function clearSel() {
     clearTimeout(timer);
-    if (!sel) return;
-    wipe(sel.win); sel = null;
+    if (!sel && !popupOn) return;
+    if (sel) { wipe(sel.win); sel = null; }
+    popupOn = false;
+    if (cb.clear) cb.clear();
+  }
+
+  /** Hard reset (book open / close, chapter change): timers, painted highlight, native selection in the page and every EPUB frame, popup. */
+  function resetSelection() {
+    clearTimeout(timer);
+    if (sel) { wipe(sel.win); sel = null; }
+    try { window.getSelection().removeAllRanges(); } catch (e) {}
+    try { if (cur && cur.rend && cur.rend.getContents) cur.rend.getContents().forEach(ct => { try { wipe(ct.document.defaultView); } catch (e) {} }); } catch (e) {}
+    popupOn = false;
     if (cb.clear) cb.clear();
   }
 
@@ -244,6 +282,7 @@ const Reader = (() => {
   /** Builds {text, context, rect} for the active selection and hands it to the UI. */
   function emit() {
     if (!sel) return;
+    if (!sel.r.startContainer.isConnected || !sel.r.endContainer.isConnected) return clearSel();   // node re-rendered under us
     const r = sel.r, sc = r.startContainer, clean = s => s.replace(/\s+/g, ' ').trim();
     const f = flatten(scopeOf(sc)), a = idxOf(f, sc, r.startOffset), b = idxOf(f, r.endContainer, r.endOffset);
     const text = clean(a >= 0 && b >= a ? f.text.slice(a, b) : r.toString());
@@ -251,8 +290,9 @@ const Reader = (() => {
     let ctx = text;
     if (a >= 0) ctx = clean(f.text.slice(sentenceBounds(f.text, a)[0], sentenceBounds(f.text, b >= a ? Math.max(a, b - 1) : a)[1])).slice(0, 600) || text;
     const rs = [...r.getClientRects()].filter(k => k.width > 0 || k.height > 0), fe = sel.win.frameElement, fr = fe ? fe.getBoundingClientRect() : { left: 0, top: 0 };
-    if (!rs.length) return;
+    if (!rs.length) return clearSel();
     const f0 = rs[0], l0 = rs[rs.length - 1];
+    popupOn = true;
     if (cb.select) cb.select({ text, context: ctx, rect: { top: f0.top + fr.top, bottom: l0.bottom + fr.top, left: f0.left + fr.left, x: (f0.left + f0.right) / 2 + fr.left } });
   }
   const emitSoon = ms => { clearTimeout(timer); timer = setTimeout(emit, ms); };
@@ -288,6 +328,7 @@ const Reader = (() => {
       });
     };
 
+    if (o.signal) o.signal.addEventListener('abort', () => { end(); clearTimeout(blankT); if (raf) cancelAnimationFrame(raf); raf = 0; g = null; }, { once: true });
     // Block native long-press menus / drag-selection / callouts
     ['contextmenu', 'selectstart', 'dragstart'].forEach(t => root.addEventListener(t, e => e.preventDefault(), opt));
     root.addEventListener('touchmove', e => { if (g && g.free && e.cancelable) e.preventDefault(); }, { passive: false, signal: o.signal });
@@ -351,7 +392,7 @@ const Reader = (() => {
         }
         if (sel) clearSel();
         if (cb.blank) {
-          blankT = setTimeout(() => { if (cb.blank) cb.blank(appPt); }, 300);
+          blankT = setTimeout(() => { if (cb.blank && !(o.signal && o.signal.aborted)) cb.blank(appPt); }, 300);
         }
         return;
       }
@@ -463,7 +504,9 @@ const Reader = (() => {
     const pdf = await pdfjsLib.getDocument(Object.assign({ data: new Uint8Array(buf.slice(0)) }, PDF_ASSETS)).promise; // copy: pdf.js may transfer the buffer
     if (cur !== c) { pdf.destroy(); return; }
     c.pdf = pdf;
-    const wrap = $('pdfWrap'), N = pdf.numPages, base = (await pdf.getPage(1)).getViewport({ scale: 1 });
+    const p1 = await pdf.getPage(1);
+    if (cur !== c) { try { pdf.destroy(); } catch (e) {} return; }
+    const wrap = $('pdfWrap'), N = pdf.numPages, base = p1.getViewport({ scale: 1 });
     const sv = saved || {};
     // New records carry { location, frac }; older ones only a percentage, so split it into page + fraction.
     let startPage = 1, startFrac = 0;
@@ -476,7 +519,7 @@ const Reader = (() => {
       startFrac = Math.min(1, Math.max(0, at - (startPage - 1)));
     }
     const inner = document.createElement('div'); inner.className = 'pdf-inner'; wrap.replaceChildren(inner); // pages live in .pdf-inner (relative box; wide when zoomed)
-    let W = 0, cw = 0, raf = 0, zoomBuilt = 0, userMoved = false, settling = true; c.page = startPage; c.frac = startFrac;
+    let W = 0, cw = 0, raf = 0, zoomBuilt = 0, userMoved = false, settling = true, lastScroll = 0; c.page = startPage; c.frac = startFrac;
     // A real gesture must win over the delayed restore below (a scroll event cannot tell us apart).
     ['pointerdown', 'touchstart', 'wheel', 'keydown'].forEach(ev =>
       wrap.addEventListener(ev, () => { userMoved = true; settling = false; }, { passive: true, signal: c.ac.signal }));
@@ -527,8 +570,10 @@ const Reader = (() => {
       const b = bx[i], fr = Math.min(1, Math.max(0, (top - b.offsetTop) / (b.offsetHeight || 1)));
       return { percentage: Math.min(1, (i + fr) / N), location: i + 1, frac: fr };
     };
-    const sync = () => { raf = 0; if (zooming) return; const p = calc(); c.page = p.location; c.frac = p.frac; if (prog) prog(p); };
-    c.snap = calc;
+    // While hidden (tab switch → scrollTop silently resets) or before the saved position is restored, nothing is reported or saved.
+    const sync = () => { raf = 0; if (zooming || cur !== c || !wrap.clientHeight || (settling && !userMoved)) return; const p = calc(); c.page = p.location; c.frac = p.frac; if (prog) prog(p); };
+    const known = () => ({ percentage: Math.min(1, ((c.page || 1) - 1 + (c.frac || 0)) / N), location: c.page || 1, frac: c.frac || 0 });
+    c.snap = () => ((settling && !userMoved) || !wrap.clientHeight ? known() : calc());
     // Progress panel / bookmark support: page info, page jumps, exact position restore
     c.pageInfo = () => ({ total: N, current: Math.min(N, Math.max(1, c.page || 1)), pct: calc().percentage });
     c.goToProgress = p => {
@@ -591,7 +636,8 @@ const Reader = (() => {
       }
 
       zooming = false;
-      if (box) await draw(box); // Сначала рисуем текущую страницу, чтобы не было мигания
+      if (box) { try { await draw(box); } catch (e) { console.warn('PDF page', e); } } // Сначала рисуем текущую страницу, чтобы не было мигания
+      if (cur !== c) return;
 
       c.io = new IntersectionObserver(es => es.forEach(en => {
         if (en.isIntersecting) draw(en.target).catch(e => console.warn('PDF page', en.target.dataset.n, e));
@@ -604,6 +650,7 @@ const Reader = (() => {
 
 
     wrap.addEventListener('scroll', () => {
+      lastScroll = Date.now();
       clearSel();
       // During the restore window a browser-initiated scroll (URL bar collapse, late layout, keyboard) snaps
       // back to the saved page instead of overwriting the position with an intermediate (wrong) one.
@@ -611,7 +658,14 @@ const Reader = (() => {
       if (!raf) raf = requestAnimationFrame(sync);
     }, { passive: true, signal: c.ac.signal });
     // Called (debounced) by the ResizeObserver on #bookStage; also commits a zoom change
-    c.relayout = () => { if (cur === c && (wrap.clientWidth !== W || Display.get().bookZoom !== zoomBuilt)) c.commit(); };
+    c.relayout = () => {
+      if (cur !== c || !wrap.clientHeight) return;
+      if (wrap.clientWidth !== W || Display.get().bookZoom !== zoomBuilt) { c.commit(); return; }
+      if (!raf && Date.now() - lastScroll > 400 && !(settling && !userMoved) && calc().location !== (c.page || 1)) {   // scrollTop was reset while hidden
+        const bx = inner.children[Math.min(N, Math.max(1, c.page || 1)) - 1];
+        if (bx) wrap.scrollTop = Math.max(0, bx.offsetTop + (c.frac || 0) * bx.offsetHeight - wrap.clientHeight * 0.3);
+      }
+    };
 
     /** Content point currently under the zoom anchor (pinch midpoint, else the viewport centre) + its on-screen point. */
     const pdfFocal = () => {
@@ -655,9 +709,9 @@ const Reader = (() => {
     // Re-apply the saved page after the browser has finished laying out the scroller (rotation / font metrics can
     // otherwise reset scrollTop to 0 before the first paint). Never fights a real user gesture.
     if (startPage > 1 || startFrac > 0) {
-      requestAnimationFrame(() => { applyRestore(); setTimeout(applyRestore, 120); setTimeout(applyRestore, 400); });
-      setTimeout(() => { settling = false; }, 900);
-    } else settling = false;
+      requestAnimationFrame(() => { applyRestore(); c.later(applyRestore, 120); c.later(applyRestore, 400); });
+      c.later(() => { applyRestore(); settling = false; sync(); }, 900);
+    } else { settling = false; sync(); }
     return N;
   }
 
@@ -681,6 +735,11 @@ const Reader = (() => {
 
     // Fail fast if the archive can't be opened
     await book.ready.catch(e => { throw new Error('EPUB parse failed: ' + (e && e.message ? e.message : e)); });
+    if (cur !== c) return;
+    let userMoved = false, settling = !!cfi, resolveReady; c.anchor = cfi || null;
+    c.domReady = new Promise(r => { resolveReady = r; });
+    const touchEv = () => { userMoved = true; settling = false; };
+    const emitProg = p => { if (!prog || cur !== c || (settling && !userMoved)) return; prog(p); };
 
     const rend = c.rend = book.renderTo($('epubWrap'),
       paged
@@ -689,6 +748,7 @@ const Reader = (() => {
 
     const key = e => { if (e.key === 'ArrowRight') rend.next(); else if (e.key === 'ArrowLeft') rend.prev(); };
     if (paged) document.addEventListener('keydown', key, { signal: c.ac.signal });
+    ['pointerdown', 'touchstart', 'wheel'].forEach(ev => $('epubWrap').addEventListener(ev, touchEv, { passive: true, signal: c.ac.signal }));
 
     rend.themes.default({
       body: {
@@ -706,7 +766,7 @@ const Reader = (() => {
       try { rend.themes.override('font-size', Math.round(px * z * 10) / 10 + 'px', true); } catch (e) {}
     };
     c.applyEpubFont();
-    c.relayout = () => { try { rend.resize(); } catch (e) {} };
+    c.relayout = () => { if (cur === c) try { rend.resize(); } catch (e) {} };
     // Smooth zoom: scale the rendered book with a transform while pinching — around the pinch midpoint, so the
     let epubAnchorCfi = null, epubOrigin = null;
     c.preview = z => {
@@ -754,7 +814,13 @@ const Reader = (() => {
       } catch (e) {}
       return null;
     };
-    c.snap = () => { const l = rend.currentLocation && rend.currentLocation(); const s = l && l.start; const cfi = c.exactCfi() || (s && s.cfi); return cfi ? { cfi } : null; };
+    c.snap = () => {
+      if (settling && !userMoved && c.anchor) return { cfi: c.anchor };      // saved position not restored yet: never overwrite it
+      const l = rend.currentLocation && rend.currentLocation(); const s = l && l.start; const cf = c.exactCfi() || (s && s.cfi);
+      if (!cf) return null;
+      let pc; try { if (book.locations && book.locations.length()) pc = book.locations.percentageFromCfi(cf); } catch (e) {}
+      return pc != null && isFinite(pc) ? { cfi: cf, percentage: pc } : { cfi: cf };
+    };
     // Progress panel / bookmark support: locations (or percent) based page info + jumps
     c.pageInfo = () => {
       let pct = 0;
@@ -770,15 +836,19 @@ const Reader = (() => {
       return { total: 100, current: Math.max(1, Math.min(100, Math.round(pct * 100) + 1)), pct, percent: true };  // locations not ready yet
     };
     c.goToProgress = p => {
-      try {
-        if (p && p.cfi) rend.display(p.cfi);
-        else if (p && p.percentage != null && book.locations && book.locations.length())
-          rend.display(book.locations.cfiFromPercentage(Math.min(0.9999, Math.max(0, p.percentage))));
-        else if (p && p.percentage != null) {
-          const ct = rend.manager && rend.manager.container;
-          if (ct) ct.scrollTop = p.percentage * Math.max(0, ct.scrollHeight - ct.clientHeight);
-        }
-      } catch (e) {}
+      c.domReady.then(() => {                 // only once the first chapter DOM is in place
+        if (cur !== c) return;
+        userMoved = true; settling = false;     // an explicit jump is an intentional position change
+        try {
+          if (p && p.cfi) Promise.resolve(rend.display(p.cfi)).catch(() => {});
+          else if (p && p.percentage != null && book.locations && book.locations.length())
+            Promise.resolve(rend.display(book.locations.cfiFromPercentage(Math.min(0.9999, Math.max(0, p.percentage))))).catch(() => {});
+          else if (p && p.percentage != null) {
+            const ct = rend.manager && rend.manager.container;
+            if (ct) ct.scrollTop = p.percentage * Math.max(0, ct.scrollHeight - ct.clientHeight);
+          }
+        } catch (e) {}
+      });
     };
     c.goToPage = n => {
       const t = c.pageInfo();
@@ -823,54 +893,69 @@ const Reader = (() => {
       st.textContent = frameCss();
       d.head.appendChild(st);
       d.documentElement.style.touchAction = paged ? 'pan-y' : 'pan-x pan-y';
+      try { d.defaultView.getSelection().removeAllRanges(); } catch (e) {}
+      ['pointerdown', 'touchstart', 'wheel', 'keydown'].forEach(ev => d.addEventListener(ev, touchEv, { passive: true, signal: c.ac.signal }));
       applyMarks(d.body);
       attach(d.body, { signal: c.ac.signal, onSwipe: paged ? s => (s > 0 ? rend.next() : rend.prev()) : null, scroller: () => (paged ? null : rend.manager.container) });
       attachPinch(d.body, c.ac.signal, { focal: setPinchFocal, focalDone: clearPinchFocal });
-      if (paged) d.addEventListener('keydown', key);
+      if (paged) d.addEventListener('keydown', key, { signal: c.ac.signal });
       // Scrolling INSIDE a section fires no 'relocated': save the exact character-level CFI (debounced) so even
       // a hard kill of the app restores the exact line, not just the last section / paragraph boundary.
       d.addEventListener('scroll', () => {
         clearSel();
         if (paged) return;
-        clearTimeout(c._scrollSave);
-        c._scrollSave = setTimeout(() => {
-          if (cur !== c || !prog) return;
-          try {
-            const l = rend.currentLocation && rend.currentLocation(), s = l && l.start;
-            const pc = s ? (book.locations && book.locations.length() ? book.locations.percentageFromCfi(s.cfi) : s.percentage || 0) : 0;
-            prog({ percentage: pc, cfi: c.exactCfi() || (s && s.cfi) });
-          } catch (e) {}
+        c.debounce('scroll', () => {
+          const l = rend.currentLocation && rend.currentLocation(), s = l && l.start;
+          const pc = s ? (book.locations && book.locations.length() ? book.locations.percentageFromCfi(s.cfi) : s.percentage || 0) : 0;
+          emitProg({ percentage: pc, cfi: c.exactCfi() || (s && s.cfi) });
         }, 500);
-      }, { passive: true });
+      }, { passive: true, signal: c.ac.signal });
     });
 
     rend.on('relocated', l => {
       const s = l.start; if (!s) return; clearSel();
-      const pc = book.locations && book.locations.length() ? book.locations.percentageFromCfi(s.cfi) : s.percentage || 0;
-      if (prog) prog({ percentage: pc, cfi: c.exactCfi() || s.cfi });
+      c.debounce('reloc', () => {                      // coalesce bursts: exactCfi() forces layout
+        const pc = book.locations && book.locations.length() ? book.locations.percentageFromCfi(s.cfi) : s.percentage || 0;
+        emitProg({ percentage: pc, cfi: c.exactCfi() || s.cfi });
+      }, 120);
     });
 
     // Display the saved position. If the stored CFI fails, fall back to the start.
     try { await rend.display(cfi || undefined); }
-    catch (e) { console.warn('[epub] display(cfi) failed, retrying from start', e); await rend.display(); }
+    catch (e) { console.warn('[epub] display(cfi) failed, retrying from start', e); c.anchor = null; settling = false; await rend.display(); }
+    if (cur !== c) return;
+    resolveReady();
+    const emitNow = () => {
+      try {
+        const l = rend.currentLocation && rend.currentLocation(), s = l && l.start;
+        if (s) emitProg({ percentage: (book.locations && book.locations.length() ? book.locations.percentageFromCfi(s.cfi) : s.percentage) || 0, cfi: c.exactCfi() || s.cfi });
+      } catch (e) {}
+    };
+    if (settling && cfi) {
+      // Fonts / images finish loading after display(): re-anchor to the saved CFI until the layout is stable (never fights the user).
+      const again = () => { if (settling && !userMoved) { try { Promise.resolve(rend.display(cfi)).catch(() => {}); } catch (e) {} } };
+      c.later(again, 350); c.later(again, 900);
+      c.later(() => { settling = false; emitNow(); }, 1500);
+    } else settling = false;
 
-    // Locations for progress % — do NOT await this before display, it's slow. Delayed further: generating
-    // locations of a heavy book right after opening competes with the first render (that was the freeze).
-    setTimeout(() => {
-      if (cur !== c || !book || !book.ready) return;
-      book.ready.then(() => {
-        if (cur !== c || !book.locations) return;
-        return book.locations.generate(1600);
-      }).catch(() => {}).then(() => {
-        // Locations finished (pageInfo total switches from percent-mode to the location count):
-        // re-emit the position so the progress panel re-syncs its slider and counter.
-        if (cur !== c || !prog || !book.locations) return;
-        try {
-          const l = rend.currentLocation && rend.currentLocation(), s = l && l.start;
-          if (s) prog({ percentage: (book.locations.length() ? book.locations.percentageFromCfi(s.cfi) : s.percentage) || 0, cfi: c.exactCfi() || s.cfi });
-        } catch (e) {}
-      });
-    }, 2500);
+    // Locations (progress %): cached per book, otherwise generated once in idle time well after the first render.
+    const idle = (fn, t) => (window.requestIdleCallback ? requestIdleCallback(fn, { timeout: t }) : setTimeout(fn, 300));
+    c.later(async () => {
+      const lk = 'epubLoc:' + c.bookId + ':1600';
+      try {
+        let saved = null; try { saved = await getSetting(lk, null); } catch (e) {}
+        if (cur !== c) return;
+        if (saved && typeof saved === 'string') book.locations.load(saved);
+        else {
+          await new Promise(r => idle(r, 4000));
+          if (cur !== c) return;
+          await book.locations.generate(1600);
+          if (cur !== c) return;
+          try { await setSetting(lk, book.locations.save()); } catch (e) {}
+        }
+        if (cur === c) emitNow();
+      } catch (e) {}
+    }, 1800);
   }
 
   // ===================== FB2 / TXT / MD / DOCX =====================
@@ -1059,7 +1144,7 @@ const Reader = (() => {
     };
     c.goToItem = it => { const el = it && it.tp != null ? items[Math.min(items.length - 1, Math.max(0, it.tp))] : null; if (el) { wrap.scrollTop = el.offsetTop; sync(); } };
     wrap.addEventListener('pointerdown', () => { touched = true; }, { passive: true, signal: c.ac.signal });
-    const sync = () => { if (zA) return; last = calc(); if (prog) prog(last); };
+    const sync = () => { if (zA || cur !== c || !wrap.clientHeight) return; last = calc(); if (prog) prog(last); };
     c.snap = calc;
     wrap.addEventListener('scroll', () => { clearSel(); sync(); }, { passive: true, signal: c.ac.signal });
     attach(wrap, { signal: c.ac.signal, scroller: () => wrap });
@@ -1169,47 +1254,63 @@ const Reader = (() => {
    */
   async function open(id, onProgress, onReady) {
     close();
-    const c = cur = { ac: new AbortController() }, my = ++seq;
-    const [book, file, p] = await Promise.all([getBook(id), getBookFile(id), getProgress(id)]);
-    if (cur !== c || my !== seq) return;
-    if (!book) throw new Error('Book not found.');
-    if (!file || !file.data) throw new Error('Book file is missing from storage.');
-    let buf = file.data; if (buf instanceof Blob) buf = await buf.arrayBuffer();
-    if (!buf.byteLength) throw new Error('Book file is empty.');
-    if (onReady) onReady(book);
-    ['pdfWrap', 'epubWrap', 'textWrap'].forEach(i => { $(i).hidden = true; });
-    const pr = p || {}, wrapId = { pdf: 'pdfWrap', epub: 'epubWrap' }[book.format] || 'textWrap';
-    $(wrapId).hidden = false;
-    // Any change of the book area (rotation, horizontal margin, window resize) re-lays the book out.
-    // The Android URL bar collapsing/expanding also resizes the stage slightly: re-flowing a heavy book on
-    // every such tick is what made EPUBs jitter while scrolling — only a real size change re-lays it out.
-    const stage = $('bookStage');
-    if (stage && window.ResizeObserver) {
-      let sw = 0, sh = 0;
-      c.ro = new ResizeObserver(() => {
-        const w = stage.clientWidth, h = stage.clientHeight;
-        if (sw && Math.abs(w - sw) < 1 && Math.abs(h - sh) < 90) { sw = w; sh = h; return; }
-        sw = w; sh = h;
-        clearTimeout(c.rt); c.rt = setTimeout(() => { if (cur === c && c.relayout) c.relayout(); }, 150);
-      });
-      c.ro.observe(stage);
+    const c = cur = { ac: new AbortController(), bookId: Number(id), tm: new Set(), dt: {} }, my = ++seq;
+    const guard = (fn) => { try { fn(); } catch (e) { console.warn(e); } };
+    c.later = (fn, ms) => { const t = setTimeout(() => { c.tm.delete(t); if (cur === c) guard(fn); }, ms); c.tm.add(t); return t; };
+    c.debounce = (k, fn, ms) => { clearTimeout(c.dt[k]); c.dt[k] = setTimeout(() => { if (cur === c) guard(fn); }, ms); };
+    const prog = p => { try { if (onProgress && cur === c) onProgress(p); } catch (e) { console.warn(e); } };
+    resetSelection();
+    try {
+      const [book, file, p] = await Promise.all([getBook(id), getBookFile(id), getProgress(id)]);
+      if (cur !== c || my !== seq) return;
+      if (!book) throw new Error('Book not found.');
+      if (!file || !file.data) throw new Error('Book file is missing from storage.');
+      let buf = file.data; if (buf instanceof Blob) buf = await buf.arrayBuffer();
+      if (cur !== c || my !== seq) return;
+      if (!buf.byteLength) throw new Error('Book file is empty.');
+      if (onReady) guard(() => onReady(book));
+      ['pdfWrap', 'epubWrap', 'textWrap'].forEach(i => { $(i).hidden = true; });
+      const pr = p || {}, wrapId = { pdf: 'pdfWrap', epub: 'epubWrap' }[book.format] || 'textWrap';
+      $(wrapId).hidden = false;
+      // Resizes during loading are ignored (they cascaded into repeated relayouts = freeze); ONE relayout runs afterwards if the size really changed.
+      const stage = $('bookStage');
+      let sw = 0, sh = 0; const w0 = stage ? stage.clientWidth : 0, h0 = stage ? stage.clientHeight : 0;
+      const sched = () => { clearTimeout(c.rt); c.rt = setTimeout(() => { if (cur === c && c.ready && c.relayout) guard(c.relayout); }, 150); };
+      if (stage && window.ResizeObserver) {
+        c.ro = new ResizeObserver(() => {
+          if (!c.ready) return;
+          const w = stage.clientWidth, h = stage.clientHeight;
+          if (sw && Math.abs(w - sw) < 1 && Math.abs(h - sh) < 90) { sw = w; sh = h; return; }
+          sw = w; sh = h; sched();
+        });
+        c.ro.observe(stage);
+      }
+      if (book.format === 'pdf') await openPDF(buf, pr, prog, c);
+      else if (book.format === 'epub') await openEPUB(buf, pr.cfi, prog, c);
+      else if (book.format === 'docx') await openDOCX(buf, pr, prog, c);
+      else await openText(buf, book.format, pr, prog, c);
+      if (cur !== c) return;
+      c.ready = true;                                  // from now on snapshot() may be saved (never before the saved position is restored)
+      if (stage) { sw = stage.clientWidth; sh = stage.clientHeight; if (Math.abs(sw - w0) >= 1 || Math.abs(sh - h0) >= 90) sched(); }
+    } catch (e) {
+      if (cur === c) close();                          // free everything a half-opened book holds; the UI shows the error
+      throw e;
     }
-    if (book.format === 'pdf') await openPDF(buf, pr, onProgress, c);
-    else if (book.format === 'epub') await openEPUB(buf, pr.cfi, onProgress, c);
-    else if (book.format === 'docx') await openDOCX(buf, pr, onProgress, c);
-    else await openText(buf, book.format, pr, onProgress, c);
-    c.ready = true;                                  // from now on snapshot() may be saved (never before the saved position is restored)
   }
 
   function close() {
-    clearSel();
-    pinchFocal = null;
+    resetSelection();
+    pinchFocal = null; clearTimeout(zt);
     if (!cur) return;
     const c = cur; cur = null; seq++;
-    c.ac.abort();
+    c.ac.abort();                                      // removes every listener (document, stage, EPUB iframes)
     clearTimeout(c.rt); if (c.ro) c.ro.disconnect();
     if (c.io) c.io.disconnect();
+    if (c.tm) c.tm.forEach(clearTimeout);
+    if (c.dt) Object.keys(c.dt).forEach(k => clearTimeout(c.dt[k]));
+    try { const u = c.epub && c.epub.resources && c.epub.resources.urls; if (u) u.forEach(x => { try { URL.revokeObjectURL(x); } catch (e) {} }); } catch (e) {}
     [() => c.pdf && c.pdf.destroy(), () => c.rend && c.rend.destroy(), () => c.epub && c.epub.destroy()].forEach(f => { try { Promise.resolve(f()).catch(() => {}); } catch (e) {} });
+    c.pdf = c.rend = c.epub = c.snap = c.relayout = c.preview = c.commit = null;
     ['pdfWrap', 'epubWrap', 'textWrap'].forEach(i => { const e = $(i); if (e) e.replaceChildren(); });
   }
 
@@ -1237,6 +1338,7 @@ const Reader = (() => {
           });
         })
         .catch(function () { return null; });
+      if (/^blob:/.test(url)) { try { URL.revokeObjectURL(url); } catch (e) {} }
       if (d) await saveBookCover(id, d);
     } finally {
       try { book.destroy(); } catch (e) {}
@@ -1269,7 +1371,7 @@ const Reader = (() => {
   }
 
   return {
-    open, close, generateCoverForBook, setLongPressDuration, setReadingMode,
+    open, close, generateCoverForBook, setLongPressDuration, setReadingMode, setLanguage, resetSelection,
     setMarks, refreshMarks, markKey, updateStyles, applyDisplay, snapshot,
     toc, pageInfo: () => (cur && cur.pageInfo ? cur.pageInfo() : null),
     goToPage: n => { if (cur && cur.goToPage) cur.goToPage(n); },
@@ -1278,6 +1380,6 @@ const Reader = (() => {
     relayout: () => { if (cur && cur.relayout) cur.relayout(); },
     getLongPressDuration: () => lpMs,
     onSelection: f => { cb.select = f; }, onClear: f => { cb.clear = f; }, onBlankTap: f => { cb.blank = f; },
-    clearSelection: clearSel, hasSelection: () => !!sel, EDGE
+    clearSelection: clearSel, hasSelection: () => !!sel, isOpen: () => !!cur, EDGE
   };
 })();

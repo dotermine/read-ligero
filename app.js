@@ -80,7 +80,7 @@
       longPressMs: 500,
       glossOn: true, glossSize: 55, glossColor: 'amber', lookColor: 'blue', vocabColor: 'amber',
       newPerSession: 10, studyLang: '', nativeLang: '',
-      tapZone: 'center', tapZoneSize: 30
+      tapZone: 'center', tapZoneSize: 30, orientMode: null
     },
     openBookId: null,
     openBookTitle: '',
@@ -113,12 +113,16 @@
       checked: new Set(),      // checked word ids
       knownWords: new Set()
     },
+    quizModes: ['flash'],
+    openTok: 0, popupActAt: 0, sheetOpenedAt: 0, orientInternal: false,
     srs: null, srsWrites: Promise.resolve(),
     sheet: null, langEdit: null, dictWorker: null
   };
 
   window.__closeWordModal = function () { var m = document.getElementById('wordModal'); if (m) m.hidden = true; };
-  window.__closeLangModal = function () { cancelDictImport(); var m = document.getElementById('langModal'); if (m) m.hidden = true; state.langEdit = null; };
+  window.__closeLangModal = function () {
+    if (state.dictWorker) { UI.toast(T('importBusy', 'Dictionary import in progress… please wait.'), 'warn'); return; }   // closing would leave a half-written dictionary
+    cancelDictImport(); var m = document.getElementById('langModal'); if (m) m.hidden = true; state.langEdit = null; };
 
   // ===================== BOOT =====================
   function boot() {
@@ -128,7 +132,7 @@
       if (ab) ab.disabled = true;
       return;
     }
-    I18N.set('en'); // English by default; a language picked in Settings is restored below
+    setUiLang('en'); // English by default; a language picked in Settings is restored below
 
     bindTabs();
     bindLibrary();
@@ -148,6 +152,11 @@
     bindLifecycle();
     bindViewport();
     Display.bind();
+    bindBackButton();
+    bindUx();
+    bindOrientSeg();
+    window.addEventListener('unhandledrejection', function (e) { console.warn('[unhandled]', e.reason); e.preventDefault(); });
+    window.addEventListener('error', function (e) { console.warn('[error]', e.message); });
 
     applyTheme(state.settings.theme);
     applyFontSettings();
@@ -159,7 +168,7 @@
       ['wordSortKey', 'createdAt'], ['wordSortDir', -1],
       ['glossOn', true], ['glossSize', 55], ['glossColor', 'amber'], ['lookColor', 'blue'], ['vocabColor', 'amber'],
       ['newPerSession', 10], ['studyLang', ''], ['nativeLang', ''],
-      ['tapZone', 'center'], ['tapZoneSize', 30],
+      ['tapZone', 'center'], ['tapZoneSize', 30], ['quizModes', ['flash']], ['orientMode', null],
       ['lastBookId', null]
     ];
 
@@ -186,6 +195,8 @@
       if (!s.nativeLang) setSetting('nativeLang', state.settings.nativeLang);
       state.settings.tapZone = ['center', 'topbot', 'sides'].indexOf(s.tapZone) > -1 ? s.tapZone : 'center';
       state.settings.tapZoneSize = clampNum(s.tapZoneSize, 10, 60, 30);
+      state.settings.orientMode = ['auto', 'portrait', 'landscape', 'lock'].indexOf(s.orientMode) > -1 ? s.orientMode : null;
+      state.quizModes = cleanModes(s.quizModes);
       state.lastBookId = s.lastBookId ? Number(s.lastBookId) : null;
       state.viewMode = s.viewMode === 'list' ? 'list' : 'large'; // the old "small" grid no longer exists
       state.sortKey = s.sortKey === 'title' ? 'title' : 'addedAt';
@@ -196,7 +207,7 @@
       state.wordSortDir = Number(s.wordSortDir) === 1 ? 1 : -1;
 
       Reader.setLongPressDuration(state.settings.longPressMs);
-      I18N.set(state.settings.lang);
+      setUiLang(state.settings.lang);
       applyTheme(state.settings.theme);
       applyFontSettings();
       applyMarkStyles();
@@ -209,7 +220,15 @@
       updateSortUI();
       updateWordSortUI();
       renderSides();
-      return Display.load();
+      renderModes();
+      return Display.load().then(function () {
+        var o = Display.get().orientation;
+        if (!state.settings.orientMode) {              // first run of this version: mirror what the user already had
+          state.settings.orientMode = o === 0 ? 'auto' : (o === 90 ? 'landscape' : 'lock');
+          setSetting('orientMode', state.settings.orientMode);
+        } else if (state.settings.orientMode === 'auto') applyOrientMode('auto', false);
+        renderOrientSeg();
+      });
     }).catch(function (e) { console.error('[settings]', e); }).then(function () {
       refreshLibrary();
       refreshWords();
@@ -257,6 +276,11 @@
     boot();
   }
 
+  function cleanModes(arr) {
+    var out = Array.isArray(arr) ? arr.filter(function (m) { return m === 'flash' || m === 'type'; }) : [];
+    return out.length ? out : ['flash'];
+  }
+
   function cleanFields(arr, def) {
     var ids = FIELDS.map(function (f) { return f.id; });
     var out = Array.isArray(arr) ? arr.filter(function (x) { return ids.indexOf(x) > -1; }) : [];
@@ -286,13 +310,114 @@
   function flushProgress() {
     if (state.saveTimer) { clearTimeout(state.saveTimer); state.saveTimer = null; }
     if (state.openBookId) {
-      var snap = Reader.snapshot();                         // exact scroll anchor / CFI right now (null while the book is still loading)
+      var snap = null;
+      try { snap = Reader.snapshot(); } catch (e) {}                         // exact scroll anchor / CFI right now (null while the book is still loading)
       if (snap) state.pendingProgress = Object.assign({}, state.pendingProgress || {}, snap);
       if (state.pendingProgress) {
-        saveProgressLS(state.openBookId, state.pendingProgress, state.openBookTitle);   // synchronous fast path
-        saveProgress(state.openBookId, state.pendingProgress).catch(function () {});
+        try { saveProgressLS(state.openBookId, state.pendingProgress, state.openBookTitle); } catch (e) {}   // synchronous fast path
+        try { saveProgress(state.openBookId, state.pendingProgress).catch(function () {}); } catch (e) {}
       }
     }
+  }
+
+  // ===================== ANDROID BACK BUTTON =====================
+  /** Closes exactly one layer (modals/sheets → reader panels & dropdowns → reader / book dictionary → other tabs). Returns true when it did. */
+  function handleBack() {
+    function vis(id) { var el = $(id); return el && !el.hidden; }
+    // 0. dialogs created by UI.confirm / UI.choose
+    var dlg = document.querySelector('body > .modal:not([hidden]):not([id])');
+    if (dlg) { var cancelBtn = dlg.querySelector('.btn:not(.accent):not(.danger)') || dlg.querySelector('.btn'); if (cancelBtn) cancelBtn.click(); else dlg.remove(); return true; }
+    // 1. modals and bottom sheets
+    if (vis('wordModal')) { window.__closeWordModal(); return true; }
+    if (vis('langModal')) { window.__closeLangModal(); return true; }
+    if (vis('dictSheet')) { closeDictSheet(); return true; }
+    if (vis('tocSheet')) { closeTocSheet(); return true; }
+    // 2. reader panels, selection popup, dropdowns
+    var sp = $('settingsPop'), bp = $('bottomProg');
+    var dd = document.querySelector('.dd-menu.open, .colorsel-list:not([hidden]), .lang-picker-menu:not([hidden])');
+    if (vis('selPopup')) { Reader.clearSelection(); return true; }
+    if (dd) { closeAllDDs(); document.querySelectorAll('.lang-picker-menu').forEach(function (m) { m.hidden = true; }); return true; }
+    if ((sp && sp.classList.contains('open')) || (bp && bp.classList.contains('open'))) { closeReaderPanels(); return true; }
+    var bm = $('bookMenu'); if (bm && !bm.hidden) { bm.hidden = true; return true; }
+    // 3. reader / book dictionary / quiz session / other tabs → library
+    if (state.tab === 'read' && state.openBookId) { closeReader(); return true; }
+    if (state.tab === 'dict') { var db0 = $('dictBackBtn'); if (db0) db0.click(); return true; }
+    if (state.srs && !vis('quizHome')) { quitQuiz(); return true; }
+    if (state.tab !== 'library') { showTab('library'); return true; }
+    return false;                                          // 4. root library, nothing open: let the system leave the PWA
+  }
+
+  function bindBackButton() {
+    if (!window.history || !history.pushState) return;
+    try { history.replaceState({ rl: 'root' }, ''); history.pushState({ rl: 'guard' }, ''); } catch (e) { return; }
+    window.addEventListener('popstate', function () {
+      var handled = false;
+      try { handled = handleBack(); } catch (e) { console.warn('[back]', e); }
+      if (handled) { try { history.pushState({ rl: 'guard' }, ''); } catch (e) {} }
+      else { try { history.back(); } catch (e) {} }        // already consumed the guard entry: one more step leaves the app
+    });
+  }
+
+  // ===================== MOBILE UX =====================
+  function bindUx() {
+    document.addEventListener('touchstart', function () {}, { passive: true });          // enables :active feedback on iOS
+    // outside tap closes custom dropdowns
+    document.addEventListener('pointerdown', function (e) {
+      if (!e.target.closest('.lang-picker')) document.querySelectorAll('.lang-picker-menu').forEach(function (m) { m.hidden = true; });
+      if (!e.target.closest('.dd-wrap')) closeAllDDs();
+    }, true);
+    // (i) info toggles
+    document.querySelectorAll('[data-info]').forEach(function (b) {
+      b.addEventListener('click', function (e) {
+        e.stopPropagation();
+        var box = $(b.getAttribute('data-info')); if (!box) return;
+        box.hidden = !box.hidden; b.setAttribute('aria-expanded', String(!box.hidden));
+      });
+    });
+    // the on-screen keyboard must never hide the field being edited
+    document.addEventListener('focusin', function (e) {
+      var t = e.target;
+      if (!t || !/^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName) || t.type === 'checkbox' || t.type === 'radio' || t.type === 'range') return;
+      setTimeout(function () { try { t.scrollIntoView({ block: 'center', behavior: 'smooth' }); } catch (x) {} }, 300);
+    });
+  }
+
+  // ===================== SCREEN ORIENTATION (Auto / Portrait / Landscape / Lock) =====================
+  function deviceAngle() {
+    if (screen.orientation && typeof screen.orientation.angle === 'number') return screen.orientation.angle;
+    if (typeof window.orientation === 'number') return (window.orientation + 360) % 360;
+    return 0;
+  }
+  function applyOrientMode(mode, persist) {
+    state.settings.orientMode = mode;
+    if (persist !== false) setSetting('orientMode', mode);
+    state.orientInternal = true;
+    try {
+      if (mode === 'portrait') Display.set({ orientation: 0 });
+      else if (mode === 'landscape') Display.set({ orientation: 90 });
+      else if (mode === 'auto') Display.set({ orientation: deviceAngle() });
+    } finally { state.orientInternal = false; }
+    renderOrientSeg();
+  }
+  function renderOrientSeg() {
+    document.querySelectorAll('#orientSeg [data-orient-mode]').forEach(function (b) {
+      var on = b.getAttribute('data-orient-mode') === state.settings.orientMode;
+      b.classList.toggle('active', on); b.setAttribute('aria-pressed', String(on));
+    });
+  }
+  function bindOrientSeg() {
+    document.querySelectorAll('#orientSeg [data-orient-mode]').forEach(function (b) {
+      b.addEventListener('click', function () { applyOrientMode(b.getAttribute('data-orient-mode'), true); });
+    });
+    // the reader's own rotation menu changed the angle: mirror it in the segmented control
+    Display.onChange(function (st, changed) {
+      if (!changed || !changed.orientation || state.orientInternal) return;
+      var m = st.orientation === 0 ? 'portrait' : (st.orientation === 90 ? 'landscape' : 'lock');
+      state.settings.orientMode = m; setSetting('orientMode', m); renderOrientSeg();
+    });
+    var onRot = function () { if (state.settings.orientMode === 'auto') applyOrientMode('auto', false); };
+    if (screen.orientation && screen.orientation.addEventListener) screen.orientation.addEventListener('change', onRot);
+    else window.addEventListener('orientationchange', onRot);
   }
 
   // ===================== VIEWPORT / ORIENTATION RELAYOUT =====================
@@ -301,6 +426,9 @@
     var apply = function () {
       var h = (window.visualViewport && window.visualViewport.height) || window.innerHeight || document.documentElement.clientHeight;
       document.documentElement.style.setProperty('--app-height', Math.round(h) + 'px');
+      var vv = window.visualViewport, kb = vv ? Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop)) : 0;
+      document.documentElement.style.setProperty('--kb', kb + 'px');
+      document.documentElement.classList.toggle('kb-open', kb > 120);
       updateScrollbar(state.pendingProgress ? state.pendingProgress.percentage : 0);
     };
     var probe = function () {
@@ -451,8 +579,7 @@
     var el = document.getElementById('typeSummary');
     if (!el) return;
     var alignLabel = { left: 'alignLeft', justify: 'alignJustify', center: 'alignCenter', right: 'alignRight' }[state.settings.align] || 'alignLeft';
-    el.textContent = state.settings.fontSize + ' pt · ' + I18N.t(alignLabel) + ' · ' +
-      Number(state.settings.lineHeight).toFixed(1) + 'x · ' + fontById(state.settings.fontFamily).name;
+    el.textContent = state.settings.fontSize + ' pt · ' + I18N.t(alignLabel) + ' · ' + Number(state.settings.lineHeight).toFixed(1) + 'x';
   }
 
 
@@ -710,14 +837,21 @@
       // subsequent click on iOS Safari (dead buttons on mobile); only the propagation is stopped, and the
       // activation handles touch/pen (pointerup) and mouse (click) itself — never both for one tap.
       pop.addEventListener('pointerdown', function (e) { e.stopPropagation(); });
+      pop.addEventListener('touchstart', function (e) { e.stopPropagation(); }, { passive: true });
+      // The click synthesised after a touch on the popup would land on whatever appears under the finger next
+      // (e.g. the dictionary sheet backdrop, which then closed the sheet at once): swallow it.
+      document.addEventListener('click', function (e) {
+        if (Date.now() - state.popupActAt < 450 && !(e.target.closest && e.target.closest('#selPopup'))) { e.stopPropagation(); e.preventDefault(); }
+      }, true);
       var acted = 0;
       var act = function (e) {
         var btn = e.target && e.target.closest ? e.target.closest('.sel-btn') : null;
         if (!btn) return;
         var s = state.selection;
         if (!s) { pop.hidden = true; return; }        // stale popup (book reopened / selection lost): just dismiss it
+        state.popupActAt = Date.now();
         Reader.clearSelection();
-        handleSelectionAction(btn.getAttribute('data-action'), s);
+        try { handleSelectionAction(btn.getAttribute('data-action'), s); } catch (err) { console.warn(err); UI.toast(I18N.t('errorGeneric') + ': ' + err.message, 'error'); }
       };
       pop.addEventListener('pointerup', function (e) { if (e.pointerType === 'mouse') return; acted = Date.now(); act(e); });
       pop.addEventListener('click', function (e) { if (Date.now() - acted < 400) return; act(e); });
@@ -814,7 +948,7 @@
   // ===================== LOCAL DICTIONARY BOTTOM SHEET =====================
   function bindDictSheet() {
     var sheet = $('dictSheet'); if (!sheet) return;
-    $('dsBackdrop').addEventListener('click', closeDictSheet);
+    $('dsBackdrop').addEventListener('click', function () { if (Date.now() - state.sheetOpenedAt > 500) closeDictSheet(); });
     $('dsClose').addEventListener('click', closeDictSheet);
     $('dsAdd').addEventListener('click', function () {
       var sh = state.sheet; if (!sh) return;
@@ -843,7 +977,8 @@
 
   function openDictSheet(sel) {
     var lang = state.currentLangCode || 'en', token = {};
-    trackLookup(sel);
+    state.sheetOpenedAt = Date.now();
+    try { trackLookup(sel); } catch (e) {}
     document.querySelectorAll('.toast').forEach(function (t) { t.remove(); });   // never let a toast cover the sheet
     state.sheet = { text: sel.text, context: sel.context, gloss: '', token: token };
     $('dsWord').textContent = sel.text;
@@ -856,7 +991,7 @@
       var res = r[0], body = $('dsBody'); body.textContent = '';
       if (!res) {
         var m = document.createElement('div'); m.className = 'ds-empty';
-        m.textContent = r[1] ? I18N.t('notFoundDict') : I18N.t('noDictionary');
+        m.textContent = r[1] ? (I18N.t('notFoundDict') === 'notFoundDict' ? 'Not found in the dictionary.' : I18N.t('notFoundDict')) : I18N.t('noDictionary');
         body.appendChild(m); return;
       }
       state.sheet.gloss = DictCore.shortGloss(res.entries);
@@ -909,6 +1044,7 @@
 
   /** Hard reset of the selection popup + selection state (on book open / close / format switch). */
   function resetSelPopup() {
+    try { Reader.resetSelection(); } catch (e) {}
     var pop = $('selPopup'); if (pop) { pop.hidden = true; pop.style.left = ''; pop.style.top = ''; }
     state.selection = null;
     state.lastSelClearAt = 0;
@@ -932,8 +1068,9 @@
     showTab('read');
     setReaderState('loading');
 
+    var tok = ++state.openTok, tmo = 0;
     var engineTimeout = new Promise(function (_, rej) {
-      setTimeout(function () {
+      tmo = setTimeout(function () {
         rej(new Error('Reader engine timeout — check that pdf.min.js / epub.min.js / jszip.min.js exist.'));
       }, 20000);
     });
@@ -950,14 +1087,16 @@
     });
 
     Promise.race([opening, engineTimeout]).then(function () {
-      if (state.openBookId === id) {
+      clearTimeout(tmo);
+      if (state.openBookId === id && state.openTok === tok) {
         setReaderState('ok');
         updateProgressUI();                       // sync the slider with the restored page
         showTapHint();                           // brief highlight of the active tap zone
       }
     }).catch(function (err) {
+      clearTimeout(tmo);
       console.error('[reader]', err);
-      if (state.openBookId !== id) return;
+      if (state.openBookId !== id || state.openTok !== tok) return;
       setReaderState('error', err && err.message);
       UI.toast(I18N.t('openError'), 'error');
     });
@@ -986,8 +1125,9 @@
 
   function closeReader() {
     flushProgress();                             // Back button: save before closing
+    state.openTok++;                             // any open still in flight is stale now
     hideTapHint();
-    Reader.close();
+    try { Reader.close(); } catch (e) { console.warn(e); }
     resetSelPopup();                             // the popup must never survive into the library / next open
     setReaderState('ok');
     closeReaderPanels();
@@ -1530,6 +1670,7 @@
     return Promise.all([listLanguages(), db.dictionaries.toArray()]).then(function (r) {
       var langs = orderLanguageRows(r[0]);
       state.currentLangCode = bookLangFor(book, langs);
+      try { Reader.setLanguage(state.currentLangCode); } catch (e) {}
       fillBookLang(r[1]);
     }).catch(function () { state.currentLangCode = 'en'; });
   }
@@ -1581,6 +1722,7 @@
   /** Picks the source language of the open book (dictionary + translation pair follow at once). */
   function setBookLangDD(code) {
     state.currentLangCode = code;
+    try { Reader.setLanguage(code); } catch (e) {}
     if (state.openBookId) db.books.update(Number(state.openBookId), { langCode: code }).catch(function () {});
     updateLangMenuUI();
     closeAllDDs();
@@ -1718,7 +1860,7 @@ function bindSettingsEvents() {
   // ----- Interface language (плоский select) -----
   if (langSel) langSel.addEventListener('change', function () {
     state.settings.lang = this.value;
-    I18N.set(this.value);
+    setUiLang(this.value);
     setSetting('lang', this.value);
     updateLangRows();
     // re-render dynamic, JS-built UI in the new language
@@ -1756,7 +1898,7 @@ function bindSettingsEvents() {
   // ----- Reset all settings (Danger zone) -----
   var resetBtn = document.getElementById('resetSettingsBtn');
   if (resetBtn) resetBtn.addEventListener('click', function () {
-    UI.confirm(I18N.t('resetAllHint'), {
+    UI.confirm(T('resetWarn', 'Resets only interface and reading settings. Books, saved words, and bookmarks remain untouched.'), {
       danger: true,
       ok: I18N.t('resetAll')
     }).then(function (yes) {
@@ -1774,7 +1916,8 @@ function bindSettingsEvents() {
         glossSize: 55,
         glossColor: 'amber',
         lookColor: 'blue',
-        vocabColor: 'amber'
+        vocabColor: 'amber',
+        orientMode: 'auto'
       };
 
       return Promise.all(Object.keys(defaults).map(function (k) {
@@ -1787,6 +1930,8 @@ function bindSettingsEvents() {
         applyMarkStyles();
         applyReadingMode();
         Reader.setLongPressDuration(state.settings.longPressMs);
+        Display.set({ orientation: 0, bookZoom: 1, bookLocked: false }, { force: true, persist: true });
+        applyOrientMode('auto', false);
         renderSettingsControls();
         UI.toast(I18N.t('resetDone'), 'success');
       }).catch(function (err) {
@@ -1894,7 +2039,7 @@ function bindSettingsEvents() {
     if (!el) return;
     var g = paletteGet(GLOSS_COLORS, state.settings.glossColor);
     var l = paletteGet(HILITE_COLORS, state.settings.lookColor);
-    el.textContent = state.settings.glossSize + '% • ' + I18N.t(g.name) + ' / ' + I18N.t(l.name);
+    el.textContent = state.settings.glossSize + '% · ' + I18N.t(g.name);
   }
 
   function setSwitchLabels() {
@@ -1921,6 +2066,8 @@ function bindSettingsEvents() {
     updateStyleSummary();
     updateTypeSummary();
     updateOrientUI();
+    renderOrientSeg();
+    renderModes();
     renderQuizHome();
   }
 
@@ -2009,7 +2156,7 @@ function bindSettingsEvents() {
     var offText = off ? String(off.textContent || '').trim() : '';
     var ready = /✓/.test(offText);
     var usage = us && us.textContent && us.textContent !== '—' ? us.textContent : '';
-    b.textContent = (ready && offText ? offText : I18N.t('offlineStatus')) + (usage ? ' • ' + usage : '');
+    b.textContent = ready && offText ? offText.replace(/\((\d+)\/\d+ /, '($1 ') : (I18N.t('offlineStatus') + (usage ? ' · ' + usage : ''));
     b.classList.toggle('ok', !!ready);
   }
 
@@ -2172,7 +2319,7 @@ function bindSettingsEvents() {
       if (!list) return;
       list.innerHTML = '';
       var summary = document.getElementById('studyLangSummary');
-      if (summary) summary.textContent = langs.length ? (langs.length + ' · ' + langs.map(function (l) { return languageLabel(l.code); }).slice(0, 2).join(', ') + (langs.length > 2 ? '…' : '')) : I18N.t('noLanguages');
+      if (summary) summary.textContent = tfx('nActive', '{0} active', langs.length);
       if (!langs.length) {
         list.innerHTML = '<div class="empty" style="padding:20px 0;font-size:13px">' + esc(I18N.t('noLanguages')) + '</div>';
         return;
@@ -2395,31 +2542,71 @@ function bindSettingsEvents() {
   }
 
   // ----- dictionary import (Web Worker: unzip / untar / xz / parse / index, UI stays responsive) -----
+  var IMP_STAGES = { read: 'Reading file…', unpack: 'Extracting archive…', parse: 'Reading entries…', index: 'Building index…', clear: 'Removing the old dictionary…', store: 'Writing to database…' };
+
+  function setImportBusy(on) {
+    ['lDict', 'langSave', 'lCode'].forEach(function (id) {
+      var el = $(id); if (!el) return;
+      if (id === 'lCode') el.disabled = on || !!state.langEdit; else el.disabled = on;
+    });
+    var m = $('langModal'); if (m) m.classList.toggle('importing', !!on);
+  }
+
   function cancelDictImport() {
     if (state.dictWorker) { try { state.dictWorker.terminate(); } catch (e) {} state.dictWorker = null; }
     var pr = $('lDictProg'); if (pr) pr.hidden = true;
-    var sv = $('langSave'); if (sv) sv.disabled = false;
+    setImportBusy(false);
+  }
+
+  function paintImport(pct, stage, extra) {
+    var bar = $('lDictBar'), pc = $('lDictPct'), st = $('lDictStage'), tx = $('lDictTxt');
+    if (bar) bar.style.width = pct + '%';
+    if (pc) pc.textContent = pct + '%';
+    if (st) st.textContent = T('impx_' + stage, IMP_STAGES[stage] || stage);
+    if (tx) tx.textContent = extra || '';
   }
 
   /** Runs the import worker. Resolves { count, name, format } or rejects with a readable message. */
   function importDictionary(code, file) {
     return new Promise(function (resolve, reject) {
       if (!window.Worker) { reject(new Error(I18N.t('noWorker'))); return; }
-      var w = new Worker('dictworker.js');
+      if (state.dictWorker) { reject(new Error(T('importBusy', 'Dictionary import in progress… please wait.'))); return; }
+      var w;
+      try { w = new Worker('dictworker.js'); } catch (e) { reject(e); return; }
       state.dictWorker = w;
-      var prog = $('lDictProg'), bar = $('lDictBar'), txt = $('lDictTxt');
-      prog.hidden = false; bar.style.width = '0%'; txt.textContent = I18N.t('impRead');
-      $('langSave').disabled = true;
+      var prog = $('lDictProg');
+      prog.hidden = false; setImportBusy(true); paintImport(0, 'read', file.name);
+      var finish = function () {
+        if (state.dictWorker === w) state.dictWorker = null;
+        try { w.terminate(); } catch (e) {}
+        setImportBusy(false);
+      };
       w.onmessage = function (ev) {
         var m = ev.data || {};
-        if (m.type === 'progress') {
-          bar.style.width = m.pct + '%';
-          txt.textContent = I18N.t('imp_' + m.stage) + ' ' + m.pct + '%';
-        } else if (m.type === 'done') { cancelDictImport(); resolve(m); }
-        else if (m.type === 'error') { cancelDictImport(); reject(new Error(m.message)); }
+        if (m.type === 'progress') paintImport(m.pct, m.stage, file.name);
+        else if (m.type === 'done') { finish(); var st = $('lDictStage'); paintImport(100, 'store', file.name); if (st) st.textContent = T('impDone', 'Done ✓'); resolve(m); }
+        else if (m.type === 'error') { finish(); prog.hidden = true; reject(new Error(m.message)); }
       };
-      w.onerror = function (e) { cancelDictImport(); reject(new Error(e.message || 'Worker error')); };
-      w.postMessage({ type: 'import', file: file, lang: code });
+      w.onerror = function (e) { finish(); prog.hidden = true; reject(new Error((e && e.message) || 'Worker error')); };
+      try { w.postMessage({ type: 'import', file: file, lang: code }); } catch (e) { finish(); prog.hidden = true; reject(e); }
+    });
+  }
+
+  /** Starts the import the moment a file is chosen (no need to press Save first). */
+  function onDictFileChosen() {
+    var inp = $('lDict'), f = inp && inp.files && inp.files[0];
+    if (!f) return;
+    var code = state.langEdit ? state.langEdit.code : ($('lCode') || {}).value;
+    if (!code) { UI.toast(I18N.t('enterLangCode'), 'warn'); inp.value = ''; return; }
+    importDictionary(code, f).then(function (r) {
+      if (typeof invalidateDictCache === 'function') invalidateDictCache();       // lookups may now find entries
+      UI.toast(tf('dictImported', r.count, r.name), 'success', 5000);
+      var info = $('lDictInfo'); if (info) info.textContent = tf('dictCurrent', r.name || f.name, r.count);
+      inp.value = '';
+      refreshLanguages(); renderDictManage();
+    }).catch(function (err) {
+      inp.value = '';
+      UI.toast(I18N.t('importError') + ': ' + (err && err.message), 'error', 7000);
     });
   }
 
@@ -2440,7 +2627,11 @@ function bindSettingsEvents() {
       });
     });
 
+    var dictInp = $('lDict');
+    if (dictInp) dictInp.addEventListener('change', onDictFileChosen);
+
     save.addEventListener('click', function () {
+      if (state.dictWorker) return;
       var edit = state.langEdit;
       var code = edit ? edit.code : document.getElementById('lCode').value;
       if (!code) { UI.toast(I18N.t('enterLangCode'), 'warn'); return; }
@@ -2467,12 +2658,7 @@ function bindSettingsEvents() {
         : addLanguage(data);
       saved.then(function () {
         refreshLanguages(); renderDictManage(); resolveStudyLang();
-        if (!dictFile) { window.__closeLangModal(); return; }
-        return importDictionary(code, dictFile).then(function (r) {
-          UI.toast(tf('dictImported', r.count, r.name), 'success', 5000);
-          if (typeof invalidateDictCache === 'function') invalidateDictCache();   // lookups may now find entries
-          window.__closeLangModal(); refreshLanguages(); renderDictManage(); resolveStudyLang();
-        });
+        window.__closeLangModal();
       }).catch(function (err) { UI.toast(I18N.t('importError') + ': ' + err.message, 'error', 7000); });
     });
   }
@@ -2481,7 +2667,7 @@ function bindSettingsEvents() {
   function openLangModal(existing) {
     state.langEdit = existing && existing.code ? existing : null;
     var f = document.getElementById('lDict'); if (f) f.value = '';
-    $('lDictProg').hidden = true; $('langSave').disabled = false;
+    $('lDictProg').hidden = true; setImportBusy(false);
     listLanguages().then(function (langs) {
       var have = langs.map(function (l) { return l.code; });
       var sel = document.getElementById('lCode'), firstFree = '';
@@ -2500,6 +2686,15 @@ function bindSettingsEvents() {
       sel.disabled = !!e;
       fillLangRow(LANG_PAIRS[0], e ? langCfgForRow(e, 'web') : null);
       fillLangRow(LANG_PAIRS[1], e ? langCfgForRow(e, 'app') : null);
+      if (!e) {                                          // new language: sensible defaults instead of empty dropdowns
+        var df = ExtLinks.defaults();
+        [[LANG_PAIRS[0], df.online.preset], [LANG_PAIRS[1], df.app.preset]].forEach(function (x) {
+          var ps = $(x[0].visibleSel), pu = $(x[0].visibleUrl);
+          if (!ps || !Array.prototype.some.call(ps.options, function (o) { return o.value === x[1]; })) return;
+          ps.value = x[1];
+          if (pu) pu.value = langPresetUrl(x[1], langPresetKind(x[1]), x[0].mode);
+        });
+      }
       syncLegacyTransport(e ? langCfgOf(e, 'dict') : null, e ? langCfgOf(e, 'translator') : null);
       var info = $('lDictInfo'); info.textContent = '';
       if (e) getDictionaryMeta(e.code).then(function (m) {
@@ -2646,6 +2841,19 @@ function bindSettingsEvents() {
     if (startBtn) startBtn.addEventListener('click', startQuiz);
     if (quitBtn) quitBtn.addEventListener('click', quitQuiz);
 
+    // Training modes: Flashcards and/or Type Answer (both = random mix); at least one must stay checked
+    var mf = $('modeFlash'), mt = $('modeType');
+    [mf, mt].forEach(function (chk) {
+      if (!chk) return;
+      chk.addEventListener('change', function () {
+        var next = [];
+        if (mf.checked) next.push('flash');
+        if (mt.checked) next.push('type');
+        if (!next.length) { chk.checked = true; UI.toast(T('keepOneMode', 'Keep at least one training mode.'), 'warn'); return; }
+        state.quizModes = next; setSetting('quizModes', next);
+      });
+    });
+
     // Word sorting: arrow = order, label = type (same pattern as the bookshelf)
     var ws = $('wordSortBtn');
     if (ws) ws.addEventListener('click', function (e) {
@@ -2673,6 +2881,12 @@ function bindSettingsEvents() {
     // Word selection
     $('wordsAll').addEventListener('click', function () { setVisibleChecked(true); });
     $('wordsNone').addEventListener('click', function () { setVisibleChecked(false); });
+  }
+
+  function renderModes() {
+    var mf = $('modeFlash'), mt = $('modeType');
+    if (mf) mf.checked = state.quizModes.indexOf('flash') > -1;
+    if (mt) mt.checked = state.quizModes.indexOf('type') > -1;
   }
 
   function updateWordSortUI() {
@@ -2912,12 +3126,53 @@ function bindSettingsEvents() {
   }
 
   function renderFC(w) {
-    var revealed = false, sess = state.srs;
-    var body = $('quizBody'), footer = $('quizFooter');
+    var m = state.quizModes;
+    var mode = m.length === 1 ? m[0] : (Math.random() < 0.5 ? 'flash' : 'type');
+    if (mode === 'type') renderTypeCard(w); else renderFlashCard(w);
+  }
+
+  function statusLabel(w) {
     var st = Quiz.statusOf(w);
-    var stLabel = I18N.t(st === 'new' ? 'statNew' : (st === 'review' ? 'stReview' : (st === 'learning' ? 'statLearning' : 'stRelearning')));
+    return { st: st, label: I18N.t(st === 'new' ? 'statNew' : (st === 'review' ? 'stReview' : (st === 'learning' ? 'statLearning' : 'stRelearning'))) };
+  }
+
+  /** Again / Hard / Good / Easy buttons with the next interval under each; `suggest` (1-4) is highlighted. */
+  function showRatings(acts, w, rate, suggest) {
+    var labels = Quiz.previewLabels(w, Date.now(), srsCfg());
+    acts.innerHTML = [['again', 1], ['hard', 2], ['good', 3], ['easy', 4]].map(function (b, i) {
+      return '<button class="btn ' + b[0] + (suggest === b[1] ? ' suggested' : '') + '" data-g="' + b[1] + '"><span class="gl">' + esc(I18N.t(b[0])) + '</span><span class="gi">' + esc(labels[i]) + '</span></button>';
+    }).join('');
+    acts.hidden = false;
+    Array.prototype.forEach.call(acts.children, function (btn) {
+      btn.addEventListener('click', function () { rate(Number(btn.getAttribute('data-g'))); });
+    });
+  }
+
+  function rateCurrent(g) {
+    var sess = state.srs; if (!sess) return;
+    var res = sess.answer(g, Date.now());
+    if (res) {                                              // saved immediately: quitting mid-session loses nothing
+      state.srsWrites = state.srsWrites.then(function () { return updateWordSrs(res.id, res.patch); }).catch(function () {});
+    }
+    renderQuestion();
+  }
+
+  /** The expected answer of a card: the first filled field of the back side (translation first when it is on the back). */
+  function expectedAnswer(w) {
+    var order = ['wordTr', 'word', 'sentenceTr', 'sentence'].filter(function (id) { return state.cardBack.indexOf(id) > -1; });
+    for (var i = 0; i < order.length; i++) {
+      var f = FIELDS.filter(function (x) { return x.id === order[i]; })[0], v = w[f.key];
+      if (v != null && String(v).trim() && String(v).trim() !== '-') return String(v).trim();
+    }
+    return String(w.translation || w.foreign || '').trim();
+  }
+
+  function renderFlashCard(w) {
+    var revealed = false;
+    var body = $('quizBody'), footer = $('quizFooter');
+    var sl = statusLabel(w);
     body.innerHTML = '<div class="flashcard" id="fcCard" role="button" tabindex="0" aria-label="' + esc(I18N.t('tapReveal')) + '">' +
-      '<span class="fc-status fc-status-' + st + '">' + esc(stLabel) + '</span>' +
+      '<span class="fc-status fc-status-' + sl.st + '">' + esc(sl.label) + '</span>' +
       '<div class="fc-face" id="fcFace">' + faceHtml(w, state.cardFront) + '</div>' +
       '<div class="fc-hint" id="fcHint">' + esc(I18N.t('tapReveal')) + '</div></div>' +
       '<div class="fc-actions" id="fcActions" hidden></div>';
@@ -2928,24 +3183,44 @@ function bindSettingsEvents() {
       revealed = true;
       $('fcFace').innerHTML = faceHtml(w, state.cardBack); // flip to the back side
       $('fcHint').hidden = true;
-      var labels = Quiz.previewLabels(w, Date.now(), srsCfg());   // next interval under each button
-      acts.innerHTML = [['again', 1], ['hard', 2], ['good', 3], ['easy', 4]].map(function (b, i) {
-        return '<button class="btn ' + b[0] + '" data-g="' + b[1] + '"><span class="gl">' + esc(I18N.t(b[0])) + '</span><span class="gi">' + esc(labels[i]) + '</span></button>';
-      }).join('');
-      acts.hidden = false;
-      Array.prototype.forEach.call(acts.children, function (btn) {
-        btn.addEventListener('click', function () { rate(Number(btn.getAttribute('data-g'))); });
-      });
+      showRatings(acts, w, rateCurrent, 0);
     }
     card.addEventListener('click', reveal);
     card.addEventListener('keydown', function (e) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); reveal(); } });
-    function rate(g) {
-      var res = sess.answer(g, Date.now());
-      if (res) {                                              // saved immediately: quitting mid-session loses nothing
-        state.srsWrites = state.srsWrites.then(function () { return updateWordSrs(res.id, res.patch); }).catch(function () {});
-      }
-      renderQuestion();
+  }
+
+  /** Type Answer card: type → Check (case-insensitive, trimmed) → correct answer highlighted → rate. */
+  function renderTypeCard(w) {
+    var body = $('quizBody'), footer = $('quizFooter'), checked = false;
+    var sl = statusLabel(w), expected = expectedAnswer(w);
+    body.innerHTML = '<div class="flashcard fc-type" id="fcCard">' +
+      '<span class="fc-status fc-status-' + sl.st + '">' + esc(sl.label) + '</span>' +
+      '<div class="fc-face" id="fcFace">' + faceHtml(w, state.cardFront) + '</div>' +
+      '<div class="fc-type-box" id="fcTypeBox">' +
+        '<input id="fcInput" class="inp fc-input" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="done" placeholder="' + esc(T('typeAnswerPh', 'Type the answer…')) + '" aria-label="' + esc(T('typeAnswerPh', 'Type the answer…')) + '">' +
+        '<button type="button" class="btn accent fc-check" id="fcCheck">' + esc(T('check', 'Check')) + '</button>' +
+      '</div>' +
+      '<div class="fc-result" id="fcResult" hidden></div></div>' +
+      '<div class="fc-actions" id="fcActions" hidden></div>';
+    footer.innerHTML = '';
+    var inp = $('fcInput'), btn = $('fcCheck'), res = $('fcResult'), acts = $('fcActions');
+    function check() {
+      if (checked) return;
+      checked = true;
+      var typed = inp.value, ok = Quiz.checkAnswer(typed, expected);
+      inp.readOnly = true; inp.blur(); btn.hidden = true;
+      inp.classList.add(ok ? 'is-ok' : 'is-bad');
+      res.hidden = false;
+      res.innerHTML = (ok ? '' : '<div class="fc-typed">' + esc(typed.trim() || '—') + '</div>') +
+        '<div class="fc-correct">' + esc(expected) + '</div>';
+      res.classList.add(ok ? 'ok' : 'bad');
+      $('fcFace').innerHTML = faceHtml(w, state.cardFront);
+      showRatings(acts, w, rateCurrent, ok ? 3 : 1);
+      try { acts.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); } catch (e) {}
     }
+    btn.addEventListener('click', check);
+    inp.addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); check(); } });
+    setTimeout(function () { if (!checked && $('fcInput') === inp) inp.focus(); }, 60);
   }
 
   function finishQuiz() {
@@ -2976,6 +3251,21 @@ function bindSettingsEvents() {
 
   // ===================== UTIL =====================
   function $(id) { return document.getElementById(id); }
+  /** I18N.t with an English fallback for strings that have no translation key yet. */
+  function T(key, fb) { var v = I18N.t(key); return v === key ? fb : v; }
+  function tfx(key, fb) {
+    var out = T(key, fb);
+    for (var i = 2; i < arguments.length; i++) out = out.replace('{' + (i - 2) + '}', arguments[i]);
+    return out;
+  }
+  /** Labels that carry data-xt="key" keep their English text as the fallback. */
+  function localizeExtra() {
+    document.querySelectorAll('[data-xt]').forEach(function (n) {
+      if (!n.hasAttribute('data-en')) n.setAttribute('data-en', n.textContent);
+      n.textContent = T(n.getAttribute('data-xt'), n.getAttribute('data-en'));
+    });
+  }
+  function setUiLang(code) { var r = I18N.set(code); localizeExtra(); return r; }
   /** I18N.t with {0},{1}… placeholders. */
   function tf(key) {
     var out = I18N.t(key);

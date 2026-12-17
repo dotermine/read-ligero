@@ -1900,3 +1900,91 @@ html[data-css-rotate="90"] #spLangCode span,
 html[data-css-rotate="270"] #spLangCode span {
   max-width: 54px;
 }
+
+/* =====================================================================
+   Settings refactor (4 cards), quiz training modes, import progress, mobile UX
+   ===================================================================== */
+.set-theme-row .theme-swatches { margin-left: auto; }
+.set-label-i { display: inline-flex; align-items: center; gap: 8px; flex: 1 1 auto; min-width: 0; font-size: 14px; }
+.info-btn {
+  width: 22px; height: 22px; border-radius: 50%; border: 1px solid var(--border); background: var(--surface); color: var(--muted);
+  font: italic 700 12px/1 Georgia, serif; cursor: pointer; padding: 0; display: inline-flex; align-items: center; justify-content: center;
+}
+.info-btn[aria-expanded="true"] { background: var(--accent); color: #fff; border-color: transparent; }
+.set-hint-row[hidden] { display: none; }
+.set-row-2 { align-items: center; gap: 12px; }
+.set-row-text { display: flex; flex-direction: column; gap: 2px; flex: 1 1 auto; min-width: 0; }
+.set-row-text > span { font-size: 14px; }
+.set-sub-hint { font-size: 12px; line-height: 1.3; color: var(--muted); }
+.set-add-lang { margin: 10px 0 4px; width: 100%; justify-content: center; }
+
+/* Typography accordion: visibly distinct while expanded */
+.set-sub-type:not([hidden]) {
+  background: color-mix(in srgb, var(--accent) 5%, var(--surface));
+  border-bottom: 2px solid color-mix(in srgb, var(--accent) 35%, transparent);
+  border-radius: 0 0 12px 12px;
+}
+.set-nav.open[data-sub="subType"] { border-radius: 12px 12px 0 0; }
+
+/* Compact live preview: two lines, real font / size / spacing / marks / ruby translation */
+.set-preview { margin: 8px 16px 10px; padding: 10px 12px; }
+.set-preview-text {
+  font-size: clamp(14px, var(--font-size), 24px);
+  max-height: calc(2 * var(--line-height) * clamp(14px, var(--font-size), 24px) + 1.6em);
+  overflow: hidden; padding-top: .7em;
+}
+
+/* Orientation segmented control */
+.seg-4 { flex: 0 0 auto; }
+.seg-4 .seg-btn { padding: 8px 9px; font-size: 12.5px; min-height: 36px; }
+
+/* Reset card */
+.set-reset {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 4px; width: calc(100% - 24px); margin: 12px; padding: 14px 16px;
+  text-align: left; font-family: inherit; cursor: pointer; border-radius: 12px;
+  border: 1px solid rgba(198,40,40,.45); background: rgba(198,40,40,.08); color: #c62828;
+}
+.set-reset-title { font-size: 15px; font-weight: 700; }
+.set-reset-hint { font-size: 12.5px; line-height: 1.35; color: var(--text); opacity: .8; font-weight: 400; }
+.set-reset:active { background: rgba(198,40,40,.18); }
+
+/* Quiz modes + Type Answer card */
+#quizModes { margin-bottom: 12px; }
+#quizModes .side-opt { min-height: 40px; }
+.fc-type-box { display: flex; gap: 8px; width: 100%; margin-top: 16px; }
+.fc-input { flex: 1 1 auto; min-width: 0; font-size: 16px; min-height: 44px; }
+.fc-input.is-ok { border-color: var(--good); box-shadow: 0 0 0 2px color-mix(in srgb, var(--good) 30%, transparent); }
+.fc-input.is-bad { border-color: var(--bad); box-shadow: 0 0 0 2px color-mix(in srgb, var(--bad) 30%, transparent); }
+.fc-check { min-height: 44px; padding: 0 18px; }
+.fc-result { width: 100%; margin-top: 14px; display: flex; flex-direction: column; gap: 6px; align-items: center; }
+.fc-typed { color: var(--bad); text-decoration: line-through; font-size: 16px; word-break: break-word; }
+.fc-correct { font-size: 18px; font-weight: 700; padding: 8px 14px; border-radius: 10px; background: color-mix(in srgb, var(--good) 18%, transparent); color: var(--good); border: 1px solid var(--good); word-break: break-word; }
+.fc-actions .btn.suggested { box-shadow: 0 0 0 2px currentColor; }
+#quizSession:not([hidden]) { height: calc(var(--app-height, 100dvh) - 64px - env(safe-area-inset-bottom) - 28px); }
+
+/* Dictionary import progress: large, high contrast */
+.prog-lg { margin-top: 14px; padding: 14px; border-radius: 12px; background: var(--surface); border: 2px solid var(--accent); }
+.prog-lg .prog-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; margin-bottom: 8px; }
+.prog-lg .prog-stage { font-size: 15px; font-weight: 700; color: var(--text); }
+.prog-lg .prog-pct { font-size: 22px; font-weight: 800; color: var(--accent); font-variant-numeric: tabular-nums; }
+.prog-lg .prog-bar { height: 16px; border-radius: 8px; background: color-mix(in srgb, var(--text) 16%, transparent); }
+.prog-lg .prog-bar > span { background: var(--accent); border-radius: 8px; transition: width .2s linear; }
+.prog-lg .prog-txt { font-size: 13px; color: var(--text); opacity: .75; margin-top: 8px; word-break: break-all; }
+#langModal.importing .modal-box { cursor: progress; }
+
+/* Mobile UX: instant tap feedback, comfortable targets, nothing hidden by toasts or the keyboard */
+html { -webkit-tap-highlight-color: transparent; }
+.btn, .chip, .tbtn, .seg-btn, .nb, .dd-item, .sel-btn, .set-nav, .switch, .stepper button, .theme-swatch, .info-btn, .set-reset, .colorsel-btn, .lang-picker-btn {
+  touch-action: manipulation; -webkit-user-select: none; user-select: none; transition: background-color .08s ease, transform .08s ease, opacity .08s ease;
+}
+.btn, .chip, .tbtn, .seg-btn, .dd-item, .stepper button, .colorsel-btn, .lang-picker-btn { min-height: 40px; }
+.tbtn { min-width: 40px; }
+.btn:active, .chip:active, .tbtn:active, .seg-btn:active, .nb:active, .dd-item:active, .set-nav:active, .theme-swatch:active, .info-btn:active, .colorsel-btn:active, .lang-picker-btn:active {
+  transform: scale(.96); opacity: .8;
+}
+.sel-btn:active { background: color-mix(in srgb, var(--accent) 25%, transparent); transform: scale(.94); }
+.switch:active .switch-knob { width: 30px; }
+.toast-host { bottom: calc(76px + env(safe-area-inset-bottom) + var(--kb, 0px)); }
+html.kb-open .toast-host { bottom: auto; top: calc(10px + env(safe-area-inset-top)); }
+.modal-box { max-height: calc(var(--app-height, 100dvh) - 24px); overflow-y: auto; -webkit-overflow-scrolling: touch; }
+@media (prefers-reduced-motion: reduce) { .btn:active, .chip:active, .tbtn:active, .seg-btn:active, .nb:active { transform: none; } }

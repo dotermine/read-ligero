@@ -181,9 +181,22 @@
     return p.urls[platform()] || p.urls.web || '';
   }
 
+  var DEFAULT_ONLINE = 'google-web';
+  var DEFAULT_APP = { android: 'goldendict', ios: 'mdict', desktop: 'goldendict' };
+
+  /** Presets pre-selected when a study language is added: online = Google Translate, app = platform dictionary app + its URL template. */
+  function defaults(plat) {
+    plat = plat || platform();
+    var app = DEFAULT_APP[plat] || DEFAULT_APP.desktop;
+    return {
+      online: { preset: DEFAULT_ONLINE, kind: 'translator', custom: '', template: templateOf(DEFAULT_ONLINE, 'translator') },
+      app: { preset: app, kind: 'dict', custom: '', template: templateOf(app, 'dict') }
+    };
+  }
+
   var api = {
     TRANSLATORS: TRANSLATORS, DICTIONARIES: DICTIONARIES, platform: platform, build: build, open: open, find: find,
-    templateOf: templateOf
+    templateOf: templateOf, defaults: defaults, DEFAULT_ONLINE: DEFAULT_ONLINE
   };
   root.ExtLinks = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;

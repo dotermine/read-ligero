@@ -242,7 +242,20 @@
     return { id: card.id, patch: patch, requeued: requeued };
   };
 
+  /** Type-answer check: case-insensitive, trimmed, whitespace/punctuation-tolerant; any of several ";", "," or newline separated answers is accepted. */
+  function normAnswer(x) {
+    return String(x == null ? '' : x).normalize('NFC').toLowerCase().replace(/\s+/g, ' ').replace(/^[\s.,;:!?"'«»“”‘’()\-–—]+|[\s.,;:!?"'«»“”‘’()\-–—]+$/g, '').trim();
+  }
+  function checkAnswer(typed, expected) {
+    var t = normAnswer(typed);
+    if (!t) return false;
+    var full = normAnswer(expected);
+    if (t === full) return true;
+    return String(expected == null ? '' : expected).split(/[;,\n]+/).some(function (p) { var n = normAnswer(p); return !!n && n === t; });
+  }
+
   var api = {
+    checkAnswer: checkAnswer, normAnswer: normAnswer,
     DEFAULTS: DEFAULTS, schedule: schedule, previewLabels: previewLabels, formatInterval: formatInterval,
     counts: counts, nextDueAt: nextDueAt, buildQueue: buildQueue, Session: Session,
     newCardFields: newCardFields, statusOf: statusOf, DAY: DAY, MIN: MIN

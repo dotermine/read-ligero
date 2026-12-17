@@ -332,6 +332,13 @@
       <button id="addWordBtn" class="btn accent" data-i18n="addWord">+ Word</button>
     </div>
 
+    <!-- Training modes: Flashcards (Anki-style) and/or Type answer; both checked = random mix -->
+    <div id="quizModes" class="card">
+      <div class="set-label" data-xt="quizModes">Training modes</div>
+      <label class="side-opt"><input type="checkbox" id="modeFlash" checked><span data-xt="modeFlash">Flashcards (Anki-style)</span></label>
+      <label class="side-opt"><input type="checkbox" id="modeType"><span data-xt="modeType">Type Answer</span></label>
+    </div>
+
     <!-- Flashcard side configuration: left = front, right = back -->
     <div id="cardSides" class="card">
       <div class="set-label" data-i18n="cardSides">Card sides</div>
@@ -415,94 +422,75 @@
     <h2 class="title" data-i18n="settings">Settings</h2>
   </div>
 
-  <!-- ============ 1. THEME (отдельный блок сверху) ============ -->
-  <div class="set-card set-theme-card">
-    <div class="set-card-title" data-i18n="theme">Theme</div>
-    <div class="set-row set-row-center">
+  <!-- ============ CARD 1. APPEARANCE & LANGUAGES ============ -->
+  <div class="set-card">
+    <div class="set-card-title" data-xt="cardAppearance">Appearance &amp; Languages</div>
+
+    <div class="set-row set-theme-row">
+      <span data-i18n="theme">Theme</span>
       <div class="theme-swatches" role="group" aria-label="Theme">
-        <button type="button" class="theme-swatch" data-theme="light" aria-label="Light" aria-pressed="false"><span>Aa</span></button>
-        <button type="button" class="theme-swatch" data-theme="sepia" aria-label="Sepia" aria-pressed="false"><span>Aa</span></button>
-        <button type="button" class="theme-swatch" data-theme="dark" aria-label="Dark" aria-pressed="false"><span>Aa</span></button>
-        <button type="button" class="theme-swatch" data-theme="amoled" aria-label="AMOLED" aria-pressed="false"><span>Aa</span></button>
+        <button type="button" class="theme-swatch" data-theme="light" aria-label="Light" title="Light" aria-pressed="false"><span>Aa</span></button>
+        <button type="button" class="theme-swatch" data-theme="sepia" aria-label="Sepia" title="Sepia" aria-pressed="false"><span>Aa</span></button>
+        <button type="button" class="theme-swatch" data-theme="dark" aria-label="Dark" title="Dark" aria-pressed="false"><span>Aa</span></button>
+        <button type="button" class="theme-swatch" data-theme="amoled" aria-label="AMOLED Black" title="AMOLED Black" aria-pressed="false"><span>Aa</span></button>
       </div>
     </div>
-  </div>
 
-  <!-- ============ 2. LANGUAGES & DICTIONARIES ============ -->
-  <div class="set-card">
-    <div class="set-card-title" data-i18n="languagesDictionaries">Languages &amp; Dictionaries</div>
-
-    <!-- Interface language — плоский селект, всегда видим -->
     <div class="set-row">
       <span data-i18n="language">Interface language</span>
       <select id="setLang" class="inp set-inline-select"></select>
     </div>
 
-    <!-- Native language — плоский селект -->
     <div class="set-row">
-      <span data-i18n="nativeLanguage">Native language</span>
+      <span class="set-label-i"><span data-i18n="nativeLanguage">Native language</span>
+        <button type="button" class="info-btn" data-info="nativeHint" aria-label="Info" aria-expanded="false">i</button></span>
       <select id="setNative" class="inp set-inline-select"></select>
     </div>
-    <div class="hint set-hint-row" data-i18n="nativeHint">Translations (external translators and dictionaries) go into this language. Set the language of each book in the reader: display settings → Book language.</div>
+    <div class="hint set-hint-row" id="nativeHint" hidden data-i18n="nativeHint">Translations (external translators and dictionaries) go into this language. Set the language of each book in the reader: display settings → Book language.</div>
 
-    <!-- Study languages — аккордеон (список языков) -->
-    <div class="set-nav" data-sub="subStudy" role="button" tabindex="0">
-      <span class="set-nav-label" data-i18n="studyLanguages">Study languages</span>
+    <div class="set-nav" data-sub="subStudy" role="button" tabindex="0" aria-expanded="false">
+      <span class="set-nav-label" data-xt="studyLangDict">Study languages &amp; Dictionaries</span>
       <span class="set-nav-right">
-        <span class="set-nav-value" id="studyLangSummary" data-i18n="noLanguages">No languages yet.</span>
-        <button type="button" class="chip sm" id="addLanguageBtn" data-i18n="addLanguageShort">+ Add</button>
+        <span class="set-nav-value" id="studyLangSummary">0 active</span>
         <span class="set-caret" aria-hidden="true"></span>
       </span>
     </div>
     <div class="set-sub" id="subStudy" hidden>
       <div id="langList"></div>
+      <button type="button" class="btn set-add-lang" id="addLanguageBtn" data-xt="addLanguageLong">+ Add language</button>
     </div>
-    <!-- Dictionaries & translators — перенесены в langModal -->
   </div>
 
-  <!-- ============ 3. READER & TEXT VIEW ============ -->
+  <!-- ============ CARD 2. READING & TYPOGRAPHY ============ -->
   <div class="set-card">
-    <div class="set-card-title" data-i18n="readerTextView">Reader &amp; Text view</div>
+    <div class="set-card-title" data-xt="cardReading">Reading &amp; Typography</div>
 
-    <!-- 3.1 Live preview — в самом начале блока -->
-    <div class="set-preview" id="livePreview" aria-live="polite">
-      <div class="set-preview-label" data-i18n="previewLabel">Live preview</div>
-      <p class="set-preview-text">
-        The morning was
-        <span class="pv-vocab" data-pv="vocab">quiet</span>
-        and the streets were
-        <span class="pv-look" data-pv="look">empty</span>,
-        <span class="pv-gloss-wrap">
-          <span class="pv-gloss">тихий</span>
-          <span class="pv-word">serene</span>
-        </span>
-        light filled the room.
-      </p>
+    <div class="set-preview" id="livePreview" aria-live="polite" aria-label="Live preview">
+      <p class="set-preview-text">The morning was <span class="pv-vocab" data-pv="vocab">quiet</span> and the streets <span class="pv-look" data-pv="look">empty</span>, <span class="pv-gloss-wrap"><span class="pv-gloss">тихий</span><span class="pv-word">serene</span></span> light filled the room.</p>
     </div>
 
-    <!-- 3.2 Typography & Layout (аккордеон) -->
     <button type="button" class="set-nav" data-sub="subType" aria-expanded="false">
       <span class="set-nav-label" data-i18n="typographyLayout">Typography &amp; Layout</span>
       <span class="set-nav-right">
-        <span class="set-nav-value" id="typeSummary">18 pt • Left • 1.6x • System</span>
+        <span class="set-nav-value" id="typeSummary">18 pt · Left · 1.6x</span>
         <span class="set-caret" aria-hidden="true"></span>
       </span>
     </button>
-    <div class="set-sub" id="subType" hidden>
+    <div class="set-sub set-sub-type" id="subType" hidden>
       <div class="set-row">
         <span data-i18n="fontFamily">Font</span>
         <select id="fontFamilySet" class="inp" style="width:auto;max-width:190px"></select>
       </div>
       <div class="set-row">
-        <span data-i18n="fontSize">Size</span>
+        <span data-i18n="fontSize">Font size</span>
         <div class="chips fs-ctrl">
-          <button class="chip" id="fsMinus" type="button">A−</button>
+          <button class="chip" id="fsMinus" type="button" aria-label="Smaller">A−</button>
           <span id="fsVal" class="fs-val">18</span>
-          <button class="chip" id="fsPlus" type="button">A+</button>
+          <button class="chip" id="fsPlus" type="button" aria-label="Larger">A+</button>
         </div>
       </div>
       <div class="set-row">
-        <span data-i18n="align">Align</span>
+        <span data-i18n="align">Alignment</span>
         <select id="setAlign" class="inp" style="width:auto">
           <option value="left" data-i18n="alignLeft">Left</option>
           <option value="justify" data-i18n="alignJustify">Justify</option>
@@ -511,16 +499,23 @@
       </div>
       <div class="set-row">
         <span data-i18n="lineHeight">Line spacing</span>
-        <input id="setLineHeight" type="range" min="1.2" max="2.4" step="0.1" style="flex:1;max-width:180px">
+        <input id="setLineHeight" type="range" min="1.2" max="2.4" step="0.1" style="flex:1;max-width:180px" aria-label="Line spacing">
         <span id="lhVal" style="min-width:32px;text-align:right">1.6</span>
+      </div>
+      <div class="set-row">
+        <span data-i18n="bookZoom">Book zoom</span>
+        <div class="set-slider">
+          <input type="range" data-disp="bookZoom" min="0.5" max="4" step="0.01" aria-label="Book zoom">
+          <span class="qval" data-disp-val="bookZoom">100%</span>
+          <button type="button" class="chip" data-disp-reset="bookZoom" aria-label="Reset zoom">↺</button>
+        </div>
       </div>
     </div>
 
-    <!-- 3.3 Highlight & translation style (аккордеон) -->
     <button type="button" class="set-nav" data-sub="subStyle" aria-expanded="false">
       <span class="set-nav-label" data-i18n="translationStyle">Highlight &amp; translation style</span>
       <span class="set-nav-right">
-        <span class="set-nav-value" id="styleSummary">55% • Amber / Blue</span>
+        <span class="set-nav-value" id="styleSummary">55% · Amber</span>
         <span class="set-caret" aria-hidden="true"></span>
       </span>
     </button>
@@ -532,13 +527,11 @@
       <div class="set-row"><span data-i18n="vocabColor">Learning list highlight</span><div class="colorsel" data-colorsel="vocabColor"></div></div>
     </div>
 
-    <!-- 3.4 Translation above saved words (плоский switch) -->
     <div class="set-row">
       <span data-i18n="glossShow">Translation above saved words</span>
-      <button type="button" role="switch" class="switch" id="glossOn" aria-checked="true" aria-label="Show translation above saved words"><span class="switch-knob"></span></button>
+      <button type="button" role="switch" class="switch" id="glossOn" aria-checked="true" aria-label="Translation above saved words"><span class="switch-knob"></span></button>
     </div>
 
-    <!-- 3.5 Reading mode (плоский сегмент) -->
     <div class="set-row">
       <span data-i18n="readingMode">Reading mode</span>
       <div class="seg" role="group" aria-label="Reading mode">
@@ -546,44 +539,36 @@
         <button type="button" class="seg-btn" data-mode="scroll" data-i18n="modeScroll">Scroll</button>
       </div>
     </div>
+  </div>
 
-    <!-- 3.6 Screen orientation (плоский ряд — НЕ скрыт в подменю) -->
-    <div class="set-row set-row-orient">
+  <!-- ============ CARD 3. CONTROLS & SCREEN ============ -->
+  <div class="set-card">
+    <div class="set-card-title" data-xt="cardControls">Controls &amp; Screen</div>
+
+    <div class="set-row">
       <span data-i18n="orientation">Screen orientation</span>
-      <div class="orient-grid" role="group" aria-label="Screen orientation">
-        <button type="button" class="o-opt" data-disp-orient="0" aria-pressed="false" aria-label="Portrait (0°)"></button>
-        <button type="button" class="o-opt" data-disp-orient="90" aria-pressed="false" aria-label="Landscape, right (90°)"></button>
-        <button type="button" class="o-opt" data-disp-orient="180" aria-pressed="false" aria-label="Portrait, reversed (180°)"></button>
-        <button type="button" class="o-opt" data-disp-orient="270" aria-pressed="false" aria-label="Landscape, left (270°)"></button>
+      <div class="seg seg-4" id="orientSeg" role="group" aria-label="Screen orientation">
+        <button type="button" class="seg-btn" data-orient-mode="auto" data-xt="orientAuto">Auto</button>
+        <button type="button" class="seg-btn" data-orient-mode="portrait" data-xt="orientPortraitS">Portrait</button>
+        <button type="button" class="seg-btn" data-orient-mode="landscape" data-xt="orientLandscapeS">Landscape</button>
+        <button type="button" class="seg-btn" data-orient-mode="lock" data-xt="orientLockS">Lock</button>
       </div>
     </div>
 
-    <!-- Book zoom — оставлен как отдельный слайдер (часть "Screen orientation & Zoom") -->
-    <div class="set-row">
-      <span data-i18n="bookZoom">Book zoom</span>
-      <div class="set-slider">
-        <input type="range" data-disp="bookZoom" min="0.5" max="4" step="0.01" aria-label="Book zoom">
-        <span class="qval" data-disp-val="bookZoom">100%</span>
-        <button type="button" class="chip" data-disp-reset="bookZoom" aria-label="Reset zoom">↺</button>
-      </div>
+    <div class="set-row set-row-2">
+      <div class="set-row-text"><span data-xt="lockHScroll">Lock horizontal scroll</span><small class="set-sub-hint" data-xt="lockHScrollHint">Prevents accidental horizontal page panning.</small></div>
+      <button type="button" role="switch" class="switch" data-disp-lock aria-checked="false" aria-pressed="false" aria-label="Lock horizontal scroll"><span class="switch-knob"></span></button>
     </div>
 
-    <!-- 3.7 Lock view (плоский switch) -->
-    <div class="set-row">
-      <span data-i18n="lockView">Lock view</span>
-      <button type="button" role="switch" class="switch" data-disp-lock aria-checked="false" aria-pressed="false" aria-label="Lock view"><span class="switch-knob"></span></button>
-    </div>
-
-    <!-- 3.8 Long-Press Duration (плоский степпер) -->
-    <div class="set-row">
-      <span data-i18n="longPress">Long-Press Duration (ms)</span>
-      <div class="stepper" data-stepper="longPressMs" role="group" aria-label="Long-press duration"><button type="button" data-step="-1" aria-label="Decrease">−</button><output class="stepper-val"></output><button type="button" data-step="1" aria-label="Increase">+</button></div>
+    <div class="set-row set-row-2">
+      <div class="set-row-text"><span data-xt="holdTime">Word selection hold time</span><small class="set-sub-hint" data-xt="holdTimeHint">How long to press a word before it is selected.</small></div>
+      <div class="stepper" data-stepper="longPressMs" role="group" aria-label="Word selection hold time"><button type="button" data-step="-1" aria-label="Decrease">−</button><output class="stepper-val"></output><button type="button" data-step="1" aria-label="Increase">+</button></div>
     </div>
   </div>
 
-  <!-- ============ 4. BACKUP & STORAGE ============ -->
+  <!-- ============ CARD 4. BACKUP & RESET ============ -->
   <div class="set-card">
-    <div class="set-card-title" data-i18n="backupStorage">Backup &amp; Storage</div>
+    <div class="set-card-title" data-xt="cardBackup">Backup &amp; Reset</div>
     <button type="button" class="set-nav set-status" data-sub="subData" aria-expanded="false">
       <span class="set-nav-label" data-i18n="dataManagement">Data Management</span>
       <span class="set-nav-right">
@@ -604,18 +589,11 @@
       <input id="importFile" type="file" hidden>
       <div class="hint" data-i18n="backupHint">The backup is a JSON file with your vocabulary, reading progress, bookmarks and settings. Dictionaries are not included: re-import the original file.</div>
     </div>
-  </div>
 
-  <!-- ============ 5. DANGER ZONE (Reset) ============ -->
-  <div class="set-card set-danger">
-    <div class="set-card-title" data-i18n="dangerZone">Danger zone</div>
-    <div class="set-row">
-      <div class="set-danger-text">
-        <span data-i18n="resetAllSettings">Reset all settings to defaults</span>
-        <div class="hint" data-i18n="resetAllHint">This restores appearance, languages and reading preferences. Books, words and bookmarks are not affected.</div>
-      </div>
-      <button type="button" class="btn btn-danger" id="resetSettingsBtn" data-i18n="resetAll">Reset…</button>
-    </div>
+    <button type="button" class="set-reset" id="resetSettingsBtn">
+      <span class="set-reset-title" data-i18n="resetAllSettings">Reset all settings</span>
+      <span class="set-reset-hint" data-xt="resetWarn">Resets only interface and reading settings. Books, saved words, and bookmarks remain untouched.</span>
+    </button>
   </div>
 </div>
 
@@ -658,8 +636,9 @@
         <input id="lDict" type="file" accept=".zip,.tar,.tar.xz,.tar.gz,.tgz,.tsv,.json,.csv,.txt">
       </label>
       <div id="lDictInfo" class="hint"></div>
-      <div id="lDictProg" class="prog" hidden>
-        <div class="prog-bar" id="lDictBar"></div>
+      <div id="lDictProg" class="prog prog-lg" hidden role="status" aria-live="polite">
+        <div class="prog-head"><span class="prog-stage" id="lDictStage"></span><span class="prog-pct" id="lDictPct">0%</span></div>
+        <div class="prog-bar"><span id="lDictBar"></span></div>
         <div class="prog-txt" id="lDictTxt"></div>
       </div>
     </div>

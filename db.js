@@ -95,17 +95,27 @@ function getProgress(id) {
   });
 }
 
+var progQ = {};
+/** Serialised per book: the debounce timer and flushProgress() can never interleave read-modify-write cycles. */
 function saveProgress(id, patch) {
-  var bid = Number(id);
-  return db.progress.get(bid).then(function (p) {
-    p = p || { bookId: bid, percentage: 0, location: 1 };
-    for (var k in patch) if (patch.hasOwnProperty(k)) p[k] = patch[k];
-    p.updatedAt = Date.now();
-    return db.progress.put(p).then(function () {
-      saveProgressLS(bid, patch);                  // keep the localStorage copy in sync too
-      return db.books.update(bid, { lastOpenedAt: Date.now() });
-    });
-  });
+  var bid = Number(id), snap = {}, k;
+  for (k in patch) if (patch.hasOwnProperty(k) && k !== '__page') snap[k] = patch[k];
+  var run = function () {
+    return db.transaction('rw', db.progress, db.books, function () {
+      return db.books.get(bid).then(function (b) {
+        if (!b) return null;                                   // book deleted meanwhile: no orphan progress row
+        return db.progress.get(bid).then(function (p) {
+          p = p || { bookId: bid, percentage: 0, location: 1 };
+          for (var q in snap) p[q] = snap[q];
+          p.updatedAt = Date.now();
+          return db.progress.put(p);
+        }).then(function () { return db.books.update(bid, { lastOpenedAt: Date.now() }); });
+      });
+    }).then(function () { saveProgressLS(bid, snap); });
+  };
+  var q = (progQ[bid] || Promise.resolve()).then(run, run);
+  progQ[bid] = q.catch(function () {});
+  return q;
 }
 
 function saveBookCover(id, dataUrl) {
@@ -255,26 +265,41 @@ function deleteDictionary(langCode) {
  * Every step is an index lookup (O(log n)); synonym rows (.syn) are followed once.
  */
 function lookupEntries(langCode, word) {
-  var lang = String(langCode || '').toLowerCase();
-  var cands = DictCore.candidates(word);
-  if (!cands[0]) return Promise.resolve(null);
+  return Promise.resolve().then(function () {
+    var lang = String(langCode || '').toLowerCase(), base = lang.split(/[-_]/)[0], langs = [lang];
+    if (base && base !== lang) langs.push(base);
+    if (!String(word == null ? '' : word).trim()) return null;
+    var groups = DictCore.candidateGroups(word);
+    if (!groups.length) return null;
 
-  function resolve(row) {
-    if (!row) return null;
-    if (row.e) return { key: row.key, entries: row.e };
-    if (row.ref) return db.dictEntries.get([lang, row.ref]).then(function (r) { return r && r.e ? { key: r.key, entries: r.e } : null; });
-    return null;
-  }
-  function byKey(i) {
-    if (i >= cands.length) return byFold(0);
-    return db.dictEntries.get([lang, cands[i]]).then(resolve).then(function (hit) { return hit || byKey(i + 1); });
-  }
-  function byFold(i) {
-    if (i >= cands.length) return null;
-    var fold = DictCore.norm(cands[i]).fold;
-    return db.dictEntries.where('[lang+fold]').equals([lang, fold]).first().then(resolve).then(function (hit) { return hit || byFold(i + 1); });
-  }
-  return hasDictionary(lang).then(function (n) { return n ? byKey(0) : null; });
+    function resolve(row, lg) {
+      if (!row) return null;
+      if (row.e) return { key: row.key, entries: row.e };
+      if (row.ref) return db.dictEntries.get([lg, row.ref]).then(function (r) { return r && r.e ? { key: r.key, entries: r.e } : null; });
+      return null;
+    }
+    function find(lg) {
+      function tryKey(list, i) {
+        if (i >= list.length) return Promise.resolve(null);
+        return db.dictEntries.get([lg, list[i]]).then(function (r) { return resolve(r, lg); }).then(function (h) { return h || tryKey(list, i + 1); });
+      }
+      function tryFold(list, i) {
+        if (i >= list.length) return Promise.resolve(null);
+        var fold = DictCore.norm(list[i]).fold;
+        return db.dictEntries.where('[lang+fold]').equals([lg, fold]).first().then(function (r) { return resolve(r, lg); }).then(function (h) { return h || tryFold(list, i + 1); });
+      }
+      function tryGroup(g) {
+        if (g >= groups.length) return Promise.resolve(null);
+        return tryKey(groups[g], 0).then(function (h) { return h || tryFold(groups[g], 0); }).then(function (h) { return h || tryGroup(g + 1); });
+      }
+      return tryGroup(0);
+    }
+    function tryLang(i) {
+      if (i >= langs.length) return null;
+      return hasDictionary(langs[i]).then(function (has) { return has ? find(langs[i]) : null; }).then(function (h) { return h || tryLang(i + 1); });
+    }
+    return tryLang(0);
+  });
 }
 
 /** Short gloss (string) for pre-filling forms, or null when the word is unknown. */

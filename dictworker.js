@@ -1,63 +1,71 @@
 /* Dictionary import Web Worker.
- * Receives { type:'import', file: File, lang, replace } → decompresses + parses (zip / tar.xz / tar.gz / tsv),
- * writes indexed rows to IndexedDB in chunks and reports progress. The UI thread never blocks.
- *
- * Messages out:  { type:'progress', stage, pct }  ·  { type:'done', count, format, name }  ·  { type:'error', message }
+ * { type:'import', file: File, lang } → unpack + parse (zip / tar.xz / tar.gz / tsv) → chunked delete of the old dictionary → chunked bulkPut.
+ * Out: { type:'progress', stage, pct } (stages: read, unpack, parse, index, clear, store) · { type:'done', count, format, name } · { type:'error', message }
  */
 'use strict';
 importScripts('lib/dexie.min.js', 'lib/jszip.min.js', 'lib/fflate.js', 'dictcore.js', 'dbschema.js');
-try { importScripts('lib/xz-decompress.min.js'); } catch (e) { /* optional tier of the offline cache: only .tar.xz needs it */ }
+try { importScripts('lib/xz-decompress.min.js'); } catch (e) { /* optional: only .tar.xz needs it */ }
 DictCore.setLibs({ fflate: self.fflate, JSZip: self.JSZip, xz: self['xz-decompress'] });
 
-// Larger write batches = fewer IndexedDB transactions/commits while importing FreeDict/WikDict archives
-// (hundreds of thousands of rows). Still chunked so progress keeps flowing and terminate() stays immediate.
-var CHUNK = 5000;
+var CHUNK = 8000, DEL = 6000, busy = false;
 
-function post(stage, pct) { self.postMessage({ type: 'progress', stage: stage, pct: Math.round(pct) }); }
+function post(stage, pct) { self.postMessage({ type: 'progress', stage: stage, pct: Math.max(0, Math.min(99, Math.round(pct))) }); }
+function fail(e) { self.postMessage({ type: 'error', message: (e && e.message) ? e.message : String(e) }); }
+
+/** Removes the old dictionary of `lang` in many small transactions (one huge delete froze the import at ~58 %). */
+function clearOld(db, lang) {
+  var n = 0, total = 0;
+  function step() {
+    return db.dictEntries.where('lang').equals(lang).limit(DEL).primaryKeys().then(function (keys) {
+      if (!keys.length) return null;
+      return db.dictEntries.bulkDelete(keys).then(function () {
+        n += keys.length; post('clear', 60 + 8 * Math.min(1, n / Math.max(total, n)));
+        return step();
+      });
+    });
+  }
+  post('clear', 60);
+  return db.dictEntries.where('lang').equals(lang).count().then(function (c) { total = c; return step(); })
+    .then(function () { return db.dictionaries.where('langCode').equals(lang).delete(); });
+}
 
 function run(msg) {
-  var db = defineReaderSchema(new Dexie(READER_DB_NAME));
-  var lang = String(msg.lang || '').toLowerCase();
+  var db = defineReaderSchema(new Dexie(READER_DB_NAME)), lang = String(msg.lang || '').toLowerCase(), file = msg.file, count = 0, meta, fail0 = null;
   if (!lang) return Promise.reject(new Error('No language selected.'));
-  var count = 0, meta;
+  if (!file) return Promise.reject(new Error('No file selected.'));
 
-  post('read', 2);
-  return msg.file.arrayBuffer().then(function (buf) {
-    post('unpack', 8);
-    return DictCore.parseFile(new Uint8Array(buf), msg.file.name, function (f) { post('parse', 25 + f * 30); });
+  post('read', 1);
+  return db.open().then(function () { return file.arrayBuffer(); }).then(function (buf) {
+    post('unpack', 3);
+    return DictCore.parseFile(new Uint8Array(buf), file.name,
+      function (f) { post('parse', 22 + f * 33); },
+      function (f) { post('unpack', 3 + f * 19); });
   }).then(function (res) {
     meta = res;
     if (!res.entries.length) throw new Error('No dictionary entries were found in this file.');
-    post('index', 58);
-    var rows = DictCore.buildRows(lang, res.entries);
-    res.entries = null;                                   // release the parsed copy before writing
+    post('index', 55);
+    var rows = DictCore.buildRows(lang, res.entries, function (f) { post('index', 55 + f * 5); });
+    res.entries = null;                                    // release the parsed copy before writing
     count = rows.length;
-    // replace any previous dictionary of this language
-    return db.transaction('rw', db.dictEntries, db.dictionaries, function () {
-      return db.dictEntries.where('lang').equals(lang).delete().then(function () {
-        return db.dictionaries.where('langCode').equals(lang).delete();
-      });
-    }).then(function () {
-      var i = 0;
+    return clearOld(db, lang).then(function () {
+      var written = 0;
       function next() {
-        if (i >= rows.length) return null;
-        var part = rows.slice(i, i + CHUNK); i += CHUNK;
+        if (!rows.length) return null;
+        var part = rows.splice(Math.max(0, rows.length - CHUNK));   // pop from the end: O(chunk), memory is freed as we go
         return db.dictEntries.bulkPut(part).then(function () {
-          post('store', 60 + 38 * Math.min(1, i / rows.length));
+          written += part.length; part = null;
+          post('store', 68 + 31 * Math.min(1, written / count));
           return next();
         });
       }
       return next();
     });
   }).then(function () {
-    return db.dictionaries.put({
-      langCode: lang, source: msg.file.name, name: meta.name || msg.file.name, format: meta.format,
-      count: count, importedAt: Date.now()
-    });
+    return db.dictionaries.put({ langCode: lang, source: file.name, name: meta.name || file.name, format: meta.format, count: count, importedAt: Date.now() });
   }).then(function () {
-    db.close();
-    self.postMessage({ type: 'done', count: count, format: meta.format, name: meta.name || msg.file.name });
-  }).catch(function (e) {
+    try { db.close(); } catch (x) {}
+    self.postMessage({ type: 'done', count: count, format: meta.format, name: meta.name || file.name });
+  }, function (e) {
     try { db.close(); } catch (x) {}
     throw e;
   });
@@ -65,8 +73,9 @@ function run(msg) {
 
 self.onmessage = function (ev) {
   var m = ev.data || {};
-  if (m.type !== 'import') return;
-  run(m).catch(function (e) {
-    self.postMessage({ type: 'error', message: (e && e.message) ? e.message : String(e) });
-  });
+  if (m.type !== 'import' || busy) return;
+  busy = true;
+  run(m).catch(fail).then(function () { busy = false; });
 };
+self.addEventListener('unhandledrejection', function (e) { e.preventDefault(); fail(e.reason); });
+self.addEventListener('error', function (e) { fail(e.error || e.message); });
