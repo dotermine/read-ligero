@@ -42,43 +42,60 @@ const Reader = (() => {
     parents.forEach(p => { if (p && p.isConnected) p.normalize(); });
   }
 
-  /** (Re)applies marks to every word of `root` that is in the vocabulary or was looked up. */
-  function applyMarks(root) {
+  /** Marks one text node (vocabulary / looked-up words). */
+  function markNode(doc, node, W) {
+    if (!node.isConnected && !node.parentNode) return;
+    const hits = []; let m; W.lastIndex = 0;
+    while ((m = W.exec(node.data))) {
+      const raw = m[0];
+      if (CJK.test(raw)) {
+        const SG = segFor();
+        if (SG) for (const g of SG.segment(raw)) {
+          if (!g.isWordLike) continue;
+          const kk = markKey(g.segment), iv = marks.vocab.has(kk);
+          if (kk && (iv || marks.looked.has(kk))) hits.push([m.index + g.index, m.index + g.index + g.segment.length, iv ? 'vocab' : 'look', iv ? marks.vocab.get(kk) : '']);
+        }
+        continue;
+      }
+      const core = raw.replace(/^['’]+|['’]+$/g, ''), k = markKey(core);
+      if (!k) continue;
+      const inVocab = marks.vocab.has(k);
+      if (!inVocab && !marks.looked.has(k)) continue;
+      const a = m.index + (raw.length - raw.replace(/^['’]+/, '').length);
+      hits.push([a, a + core.length, inVocab ? 'vocab' : 'look', inVocab ? marks.vocab.get(k) : '']);
+    }
+    for (let i = hits.length - 1; i >= 0; i--) { // reverse: earlier offsets stay valid after each split
+      const [a, b, kind, tr] = hits[i], r = doc.createRange(), sp = doc.createElement('span');
+      sp.className = 'rt-mark rt-' + kind;
+      if (tr) sp.dataset.tr = tr;
+      try {
+        r.setStart(node, a); r.setEnd(node, b);
+        r.surroundContents(sp);
+      } catch (e) { try { sp.replaceWith(...sp.childNodes); } catch (x) {} }   // stale/partial range (EPUB re-flow): keep the text intact
+    }
+  }
+
+  /**
+   * (Re)applies marks to every word of `root` that is in the vocabulary or was looked up.
+   * Large documents (EPUB chapters, text books) are processed in ~8 ms slices per animation frame so opening a
+   * chapter never blocks the main thread; `sync` (small PDF text layers) runs at once. A newer call cancels an older one.
+   */
+  function applyMarks(root, sync) {
     if (!root) return;
+    const gen = root._mg = (root._mg || 0) + 1;
     clearMarks(root);
     if (!marks.vocab.size && !marks.looked.size) return;
     const doc = root.ownerDocument, tw = doc.createTreeWalker(root, 4), nodes = [], W = /[\p{L}\p{M}\p{N}'’]+/gu;
     let n; while ((n = tw.nextNode())) if (n.data.trim()) nodes.push(n);
-    for (const node of nodes) {
-      const hits = []; let m; W.lastIndex = 0;
-      while ((m = W.exec(node.data))) {
-        const raw = m[0];
-        if (CJK.test(raw)) {
-          const SG = segFor();
-          if (SG) for (const g of SG.segment(raw)) {
-            if (!g.isWordLike) continue;
-            const kk = markKey(g.segment), iv = marks.vocab.has(kk);
-            if (kk && (iv || marks.looked.has(kk))) hits.push([m.index + g.index, m.index + g.index + g.segment.length, iv ? 'vocab' : 'look', iv ? marks.vocab.get(kk) : '']);
-          }
-          continue;
-        }
-        const core = raw.replace(/^['’]+|['’]+$/g, ''), k = markKey(core);
-        if (!k) continue;
-        const inVocab = marks.vocab.has(k);
-        if (!inVocab && !marks.looked.has(k)) continue;
-        const a = m.index + (raw.length - raw.replace(/^['’]+/, '').length);
-        hits.push([a, a + core.length, inVocab ? 'vocab' : 'look', inVocab ? marks.vocab.get(k) : '']);
-      }
-      for (let i = hits.length - 1; i >= 0; i--) { // reverse: earlier offsets stay valid after each split
-        const [a, b, kind, tr] = hits[i], r = doc.createRange(), sp = doc.createElement('span');
-        sp.className = 'rt-mark rt-' + kind;
-        if (tr) sp.dataset.tr = tr;
-        try {
-          r.setStart(node, a); r.setEnd(node, b);
-          r.surroundContents(sp);
-        } catch (e) { sp.replaceWith(...sp.childNodes); }   // stale/partial range (EPUB re-flow): keep the text intact
-      }
-    }
+    let i = 0;
+    const step = () => {
+      if (root._mg !== gen) return;
+      if (i && !root.isConnected) return;               // frame / page was unloaded meanwhile
+      const t0 = performance.now();
+      while (i < nodes.length && (sync || performance.now() - t0 < 8)) { try { markNode(doc, nodes[i++], W); } catch (e) { /* keep going */ } }
+      if (i < nodes.length) requestAnimationFrame(step);
+    };
+    step();
   }
 
   /** Re-applies marks to everything currently rendered (call after the vocabulary / lookups changed). */
@@ -86,7 +103,7 @@ const Reader = (() => {
     if (!cur) return;
     clearSel();
     if (cur.rend && cur.rend.getContents) cur.rend.getContents().forEach(ct => { if (ct.document) applyMarks(ct.document.body); });
-    document.querySelectorAll('#pdfWrap .pdf-text-layer').forEach(applyMarks);
+    document.querySelectorAll('#pdfWrap .pdf-text-layer').forEach(l => applyMarks(l, true));
     const tb = document.querySelector('#textWrap .content');
     if (tb) applyMarks(tb);
   }
@@ -544,7 +561,12 @@ const Reader = (() => {
       let task = null;
       try {
         const page = await pdf.getPage(+el.dataset.n); if (el._gen !== gen) return;
-        const vp = page.getViewport({ scale: cw / page.getViewport({ scale: 1 }).width }), dpr = window.devicePixelRatio || 1;
+        const vp = page.getViewport({ scale: cw / page.getViewport({ scale: 1 }).width });
+        let dpr = window.devicePixelRatio || 1;
+        // Cap the backing store (zoom × devicePixelRatio can reach hundreds of megapixels = freeze / out-of-memory)
+        const px = vp.width * vp.height * dpr * dpr, MAXPX = 14e6, MAXDIM = 8192;
+        if (px > MAXPX) dpr *= Math.sqrt(MAXPX / px);
+        dpr = Math.min(dpr, MAXDIM / Math.max(vp.width, vp.height));
         el.style.width = vp.width + 'px'; el.style.height = vp.height + 'px';
         const cv = document.createElement('canvas'); cv.width = Math.round(vp.width * dpr); cv.height = Math.round(vp.height * dpr);
         el.append(cv);
@@ -552,7 +574,7 @@ const Reader = (() => {
         const tc = await page.getTextContent();
         if (el._gen !== gen) { try { task.cancel(); } catch (e) {} return; }
         const layer = textLayer(tc, vp);
-        applyMarks(layer); // vocabulary / lookup highlighting
+        applyMarks(layer, true); // vocabulary / lookup highlighting (small: synchronous)
         el.append(layer);
         await task.promise;
       } catch (e) {
@@ -603,9 +625,9 @@ const Reader = (() => {
      * focal/k (zoom commit): the content point {cx,cy} stays under the same screen point {sx,sy} after the
      * re-render — zooming is anchored to the pinch midpoint / slider focus instead of an arbitrary line.
      */
-    const build = async (at, frac, focal, k) => {
+    const build = async (at, frac, anchor) => {
       if (c.io) c.io.disconnect();
-      const rezoom = !!(focal && k && k !== 1);
+      const rezoom = !!anchor;
       zoomBuilt = Display.get().bookZoom;
       W = wrap.clientWidth;
       cw = Math.max(200, Math.min(W - 8, 900)) * zoomBuilt;
@@ -628,9 +650,12 @@ const Reader = (() => {
       inner.replaceChildren(frag);
 
       const box = inner.children[Math.min(N, Math.max(1, at)) - 1];
-      if (rezoom) {
-        wrap.scrollTop = Math.max(0, focal.cy * k - focal.sy);
-        wrap.scrollLeft = Math.max(0, focal.cx * k - focal.sx);
+      if (rezoom) {                                    // the same point of the same page stays under the same screen point
+        const ab = inner.children[Math.min(N, Math.max(1, anchor.n)) - 1] || box;
+        if (ab) {
+          wrap.scrollTop = Math.max(0, ab.offsetTop + anchor.v * ab.offsetHeight - anchor.sy);
+          wrap.scrollLeft = Math.max(0, ab.offsetLeft + anchor.u * ab.offsetWidth - anchor.sx);
+        }
       } else if (box) {
         wrap.scrollTop = Math.max(0, box.offsetTop + (frac || 0) * box.offsetHeight - wrap.clientHeight * 0.3);
       }
@@ -667,41 +692,42 @@ const Reader = (() => {
       }
     };
 
-    /** Content point currently under the zoom anchor (pinch midpoint, else the viewport centre) + its on-screen point. */
-    const pdfFocal = () => {
+    /**
+     * Zoom anchor = the pinch midpoint (else the viewport centre) expressed RELATIVE TO THE PAGE under it (page number +
+     * fractions u/v of that page's box). Pages are centred with auto margins, so absolute x/y do not scale linearly with
+     * zoom — page-relative coordinates do, which is what keeps the page from drifting off-centre.
+     */
+    const pdfAnchor = () => {
+      const wr = wrap.getBoundingClientRect(), kids = inner.children;
       let sx = wrap.clientWidth / 2, sy = wrap.clientHeight / 2;
-      if (pinchFocal) {
-        const r = wrap.getBoundingClientRect();
-        sx = Math.min(Math.max(pinchFocal.x - r.left, 0), wrap.clientWidth);
-        sy = Math.min(Math.max(pinchFocal.y - r.top, 0), wrap.clientHeight);
-      }
-      return { cx: wrap.scrollLeft + sx, cy: wrap.scrollTop + sy, sx, sy };
+      if (pinchFocal) { sx = Math.min(Math.max(pinchFocal.x - wr.left, 0), wrap.clientWidth); sy = Math.min(Math.max(pinchFocal.y - wr.top, 0), wrap.clientHeight); }
+      const cx = wrap.scrollLeft + sx, cy = wrap.scrollTop + sy;
+      let lo = 0, hi = kids.length - 1;                               // last page whose top is above the anchor
+      while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (kids[mid].offsetTop <= cy) lo = mid; else hi = mid - 1; }
+      const b = kids[lo];
+      return { n: lo + 1, u: (cx - b.offsetLeft) / (b.offsetWidth || 1), v: (cy - b.offsetTop) / (b.offsetHeight || 1), sx, sy, ox: cx, oy: cy };
     };
     // Smooth zoom: while pinching / dragging the slider the already-rendered pages are only scaled with a GPU transform
-    // (real time, no re-render); when the gesture ends the pages are rendered again at the final size (sharp text).
-        let zoomAnchor = null;
+    // (real time, no canvas work); ~300 ms after the gesture the pages are re-rendered at the final size (sharp text).
+    let zoomAnchor = null;
     c.preview = z => {
       if (!zooming) {
         zooming = true;
-        const p = calc();
-        c.page = p.location;
-        c.frac = p.frac;
-        zoomAnchor = pdfFocal(); // Запоминаем точку между пальцами ОДИН раз в начале жеста
+        const p = calc(); c.page = p.location; c.frac = p.frac;
+        zoomAnchor = pdfAnchor();                                      // fixed once per gesture
       }
-      const f = zoomAnchor || pdfFocal();
+      const f = zoomAnchor;
       inner.style.willChange = 'transform';
-      inner.style.transformOrigin = f.cx + 'px ' + f.cy + 'px';
+      inner.style.transformOrigin = f.ox + 'px ' + f.oy + 'px';
       inner.style.transform = 'scale(' + (z / zoomBuilt) + ')';
     };
     c.commit = () => {
       if (cur !== c) return;
-      const k = Display.get().bookZoom / zoomBuilt;
-      const f = zoomAnchor || pdfFocal();
-      zoomAnchor = null; // Сбрасываем якорь после завершения зума
+      const a = zoomAnchor || pdfAnchor();
+      zoomAnchor = null;
       clearSel();
-      build(c.page, c.frac, f, k).catch(console.warn);
+      build(c.page, c.frac, a).catch(console.warn);
     };
-
 
     attach(wrap, { signal: c.ac.signal, scroller: () => wrap });
     attachPinch(wrap, c.ac.signal, { focal: setPinchFocal, focalDone: clearPinchFocal });
@@ -744,7 +770,7 @@ const Reader = (() => {
     const rend = c.rend = book.renderTo($('epubWrap'),
       paged
         ? { width: '100%', height: '100%', flow: 'paginated', spread: 'none' }
-        : { width: '100%', height: '100%', flow: 'scrolled', manager: 'continuous' });
+        : { width: '100%', height: '100%', flow: 'scrolled', manager: 'continuous', offset: 300, offsetDelta: 150, afterScrolledTimeout: 60 });   // small window: only the visible chapter ± one neighbour lives in the DOM
 
     const key = e => { if (e.key === 'ArrowRight') rend.next(); else if (e.key === 'ArrowLeft') rend.prev(); };
     if (paged) document.addEventListener('keydown', key, { signal: c.ac.signal });
@@ -893,6 +919,8 @@ const Reader = (() => {
       st.textContent = frameCss();
       d.head.appendChild(st);
       d.documentElement.style.touchAction = paged ? 'pan-y' : 'pan-x pan-y';
+      st.textContent += 'img,svg,video,table{max-width:100%!important}img,svg{height:auto!important}';
+      try { d.querySelectorAll('img').forEach(im => { im.loading = 'lazy'; im.decoding = 'async'; }); } catch (e) {}
       try { d.defaultView.getSelection().removeAllRanges(); } catch (e) {}
       ['pointerdown', 'touchstart', 'wheel', 'keydown'].forEach(ev => d.addEventListener(ev, touchEv, { passive: true, signal: c.ac.signal }));
       applyMarks(d.body);
@@ -933,8 +961,9 @@ const Reader = (() => {
     };
     if (settling && cfi) {
       // Fonts / images finish loading after display(): re-anchor to the saved CFI until the layout is stable (never fights the user).
-      const again = () => { if (settling && !userMoved) { try { Promise.resolve(rend.display(cfi)).catch(() => {}); } catch (e) {} } };
-      c.later(again, 350); c.later(again, 900);
+      // only when the layout really drifted (cheap check) — a blind re-display re-renders whole chapters
+      const again = () => { if (settling && !userMoved) { let x = null; try { x = c.exactCfi(); } catch (e) {} if (x !== cfi) { try { Promise.resolve(rend.display(cfi)).catch(() => {}); } catch (e) {} } } };
+      c.later(again, 700);
       c.later(() => { settling = false; emitNow(); }, 1500);
     } else settling = false;
 

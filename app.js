@@ -228,6 +228,7 @@
           setSetting('orientMode', state.settings.orientMode);
         } else if (state.settings.orientMode === 'auto') applyOrientMode('auto', false);
         renderOrientSeg();
+        resumeAfterExternal();
       });
     }).catch(function (e) { console.error('[settings]', e); }).then(function () {
       refreshLibrary();
@@ -322,6 +323,14 @@
 
   // ===================== ANDROID BACK BUTTON =====================
   /** Closes exactly one layer (modals/sheets → reader panels & dropdowns → reader / book dictionary → other tabs). Returns true when it did. */
+  /** The PWA process was killed while an external dictionary / translator was in front: reopen the book that was being read. */
+  function resumeAfterExternal() {
+    try {
+      var r = JSON.parse(localStorage.getItem('rl_ext') || 'null'); localStorage.removeItem('rl_ext');
+      if (r && r.book && Date.now() - r.t < 30 * 60 * 1000 && !state.openBookId) { state.lastBookId = Number(r.book); showTab('read'); }
+    } catch (e) {}
+  }
+
   function handleBack() {
     function vis(id) { var el = $(id); return el && !el.hidden; }
     // 0. dialogs created by UI.confirm / UI.choose
@@ -347,15 +356,53 @@
     return false;                                          // 4. root library, nothing open: let the system leave the PWA
   }
 
+  /**
+   * Hierarchical history: every open layer (tab other than the library, quiz session, modal, bottom sheet, reader panel,
+   * dropdown, dialog) owns exactly one history entry. Opening a layer pushes an entry, closing it (by button OR by Back)
+   * removes it, so the system Back button always peels off the topmost layer and only leaves the PWA from the bare library.
+   */
+  var navHist = 0, navIgnore = 0, navRaf = 0;
+
+  function layerCount() {
+    function vis(id) { var e = $(id); return !!e && !e.hidden; }
+    var n = 0;
+    if (state.tab !== 'library') n++;
+    var qh = $('quizHome'); if (state.srs && qh && qh.hidden) n++;
+    ['wordModal', 'langModal', 'dictSheet', 'tocSheet', 'bookMenu'].forEach(function (id) { if (vis(id)) n++; });
+    var sp = $('settingsPop'), bp = $('bottomProg');
+    if ((sp && sp.classList.contains('open')) || (bp && bp.classList.contains('open'))) n++;
+    if (document.querySelector('.dd-menu.open, .colorsel-list:not([hidden]), .lang-picker-menu:not([hidden])')) n++;
+    n += document.querySelectorAll('body > .modal:not([hidden]):not([id])').length;
+    return n;
+  }
+
+  function navReconcile() {
+    navRaf = 0;
+    if (navIgnore > 0) return;                              // a history traversal is still in flight
+    var depth = layerCount();
+    try {
+      if (depth > navHist) { while (navHist < depth) history.pushState({ rl: ++navHist }, ''); }
+      else if (depth < navHist) { var d = navHist - depth; navHist = depth; navIgnore++; history.go(-d); }
+    } catch (e) { console.warn('[nav]', e); }
+  }
+  function navSchedule() { if (!navRaf) navRaf = requestAnimationFrame(navReconcile); }
+
   function bindBackButton() {
     if (!window.history || !history.pushState) return;
-    try { history.replaceState({ rl: 'root' }, ''); history.pushState({ rl: 'guard' }, ''); } catch (e) { return; }
+    var st = history.state;
+    try {
+      if (st && st.rl > 0) { navIgnore++; history.go(-st.rl); }     // reloaded on top of stale entries: return to the base entry
+      else history.replaceState({ rl: 0 }, '');
+    } catch (e) { return; }
     window.addEventListener('popstate', function () {
-      var handled = false;
-      try { handled = handleBack(); } catch (e) { console.warn('[back]', e); }
-      if (handled) { try { history.pushState({ rl: 'guard' }, ''); } catch (e) {} }
-      else { try { history.back(); } catch (e) {} }        // already consumed the guard entry: one more step leaves the app
+      if (navIgnore > 0) { navIgnore--; navSchedule(); return; }  // our own history.go()
+      if (navHist <= 0) return;                                    // base entry: the browser is leaving the app
+      navHist--;
+      try { handleBack(); } catch (e) { console.warn('[back]', e); }
+      navSchedule();
     });
+    if (window.MutationObserver) new MutationObserver(navSchedule).observe(document.body, { attributes: true, subtree: true, childList: true, attributeFilter: ['hidden', 'class'] });
+    navSchedule();
   }
 
   // ===================== MOBILE UX =====================
@@ -924,6 +971,13 @@
       });
       if (r.error === 'unsupported') { UI.toast(I18N.t('platformUnsupported'), 'warn'); return; }
       if (r.error) { UI.toast(I18N.t('notConfigured'), 'warn'); return; }
+      // The reader may be killed while the other app is in front: save the position now and leave a resume marker.
+      flushProgress();
+      try {
+        localStorage.setItem('rl_ext', JSON.stringify({ book: state.openBookId, t: Date.now() }));
+        var back = function () { if (!document.hidden) { try { localStorage.removeItem('rl_ext'); } catch (e) {} document.removeEventListener('visibilitychange', back); } };
+        setTimeout(function () { document.addEventListener('visibilitychange', back); }, 600);   // page survived: marker not needed
+      } catch (e) {}
       ExtLinks.open(r.url);
     });
   }
