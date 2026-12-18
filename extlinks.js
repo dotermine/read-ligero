@@ -25,13 +25,8 @@
    * `action` must be a valid Android action string; `web` (optional) is the S.browser_fallback_url
    * used only when the app is not installed (its Play Store page or the equivalent web service).
    */
-  // FLAG_ACTIVITY_NEW_TASK (0x10000000) | FLAG_ACTIVITY_LAUNCH_ADJACENT (0x00001000): when the PWA runs in split-screen /
-  // free-form mode Android opens the dictionary or translator in the ADJACENT window instead of replacing the reader.
-  // Outside multi-window mode the system simply ignores the adjacent flag (normal launch).
-  var ADJ = ';launchFlags=0x10001000';
-
   function androidIntent(pkg, action, web) {
-    return 'intent://search/#Intent;action=' + action + ADJ + ';package=' + pkg +
+    return 'intent://search/#Intent;action=' + action + ';package=' + pkg +
       (web ? ';S.browser_fallback_url={@web};end' : ';end');
   }
 
@@ -42,13 +37,13 @@
     // (the app opens; the full URL, fragment included, is kept in the browser fallback).
     var rest = m ? m[2] : '';
     return 'intent://' + (m ? m[1] : '') + rest +
-      '#Intent;scheme=https;action=android.intent.action.VIEW' + ADJ + ';package=' + pkg + ';S.browser_fallback_url={@web};end';
+      '#Intent;scheme=https;action=android.intent.action.VIEW' + ';package=' + pkg + ';S.browser_fallback_url={@web};end';
   }
 
   /** ColorDict search intent (understood by GoldenDict, ColorDict, StarDict readers…). */
   var CD_ACTION = 'colordict.intent.action.SEARCH';
   function colordict(pkg) {
-    return 'intent://search/#Intent;action=' + CD_ACTION + ADJ + ';S.EXTRA_QUERY={word};package=' + pkg +
+    return 'intent://search/#Intent;action=' + CD_ACTION + ';S.EXTRA_QUERY={word};package=' + pkg +
       ';S.browser_fallback_url={@web};end';
   }
 
@@ -95,7 +90,7 @@
     // dictionary instead of Chrome's "scheme does not have a registered handler" dead end.
     { id: 'stardict', group: 'app', label: 'StarDict / ColorDict API',
       web: 'https://en.wiktionary.org/wiki/{word}',
-      urls: { android: 'intent://search/#Intent;action=' + CD_ACTION + ADJ + ';S.EXTRA_QUERY={word};S.browser_fallback_url={@web};end' } },
+      urls: { android: 'intent://search/#Intent;action=' + CD_ACTION + ';S.EXTRA_QUERY={word};S.browser_fallback_url={@web};end' } },
     { id: 'mdict', group: 'app', label: 'MDict',
       web: 'https://www.mdict.cn/',
       urls: { android: 'mdict://mdict.cn/search?text={word}', ios: 'mdict://mdict.cn/search?text={word}', desktop: 'mdict://mdict.cn/search?text={word}' } },
@@ -166,37 +161,52 @@
     }
     // Android intent: the browser fallback URL must be percent-encoded as a whole, after substitution
     var out = fill(tpl.replace('{@web}', fb ? encodeURIComponent(fill(fb)) : ''));
-    return { url: out };
+    return { url: out, fallback: fb ? fill(fb) : '' };
   }
 
-  /** Launches a native-app URL (intent:, custom scheme) through a throw-away anchor: the PWA page itself is never navigated away or unloaded. */
-  function launch(url) {
-    try {
-      var a = document.createElement('a');
-      a.href = url; a.rel = 'noopener noreferrer'; a.style.display = 'none';
-      document.body.appendChild(a); a.click();
-      setTimeout(function () { if (a.parentNode) a.parentNode.removeChild(a); }, 1000);
-    } catch (e) { window.location.href = url; }
+  var popupWin = null;
+  /** Web version in a sized popup (desktop / tablets / free-form windows; phones show it as an in-app tab). One window is reused. */
+  function openWeb(url) {
+    var sw = window.screen ? (screen.availWidth || 800) : 800, sh = window.screen ? (screen.availHeight || 600) : 600;
+    var w = Math.min(520, sw), h = Math.min(Math.round(sh * 0.7), 760);
+    var feat = 'popup=yes,width=' + w + ',height=' + h + ',left=' + Math.max(0, sw - w - 12) + ',top=' + Math.max(0, Math.round((sh - h) / 2));
+    var win = null;
+    try { win = window.open(url, 'rl-external', feat); } catch (e) {}
+    if (!win) {                                          // popup blocked: open as a plain new tab through a real click
+      try {
+        var a = document.createElement('a');
+        a.href = url; a.target = '_blank'; a.rel = 'noopener noreferrer'; a.style.display = 'none';
+        document.body.appendChild(a); a.click(); setTimeout(function () { if (a.parentNode) a.parentNode.removeChild(a); }, 1000);
+      } catch (e) { window.location.href = url; }
+      return;
+    }
+    popupWin = win;
+    try { win.opener = null; win.focus(); } catch (e) {}
   }
 
   /**
-   * Opens the URL as a windowed overlay where the platform allows it:
-   *  - https: a small popup window (desktop / tablets / free-form windows; phones show it as an in-app tab or custom tab on
-   *    top of the PWA). One named window is reused, so repeated lookups never pile up tabs.
-   *  - intent:// and custom schemes: launched with the ADJACENT flag (see ADJ) so a split-screen device shows the app beside the reader.
+   * Native app (intent:// on Android, custom scheme elsewhere). The browser fallback is NOT left to the browser (it would
+   * navigate the reader away): the intent is sent clean, and if the page was not left / blurred within ~1.4 s the app is
+   * considered missing and the web version opens in the popup instead. The reader page is never unloaded.
    */
-  function open(url) {
-    if (/^https?:/i.test(url)) {
-      var sw = window.screen ? (screen.availWidth || 800) : 800, sh = window.screen ? (screen.availHeight || 600) : 600;
-      var w = Math.min(520, sw), h = Math.min(Math.round(sh * 0.7), 760);
-      var feat = 'popup=yes,width=' + w + ',height=' + h + ',left=' + Math.max(0, sw - w - 12) + ',top=' + Math.max(0, Math.round((sh - h) / 2));
-      var win = null;
-      try { win = window.open(url, 'rl-external', feat); } catch (e) {}
-      if (!win) { launch(url); return; }                // popup blocked: a plain new-tab navigation via anchor, the reader stays alive
-      try { win.opener = null; win.focus(); } catch (e) {}
-    } else {
-      launch(url);                                      // intent:// carries S.browser_fallback_url for the no-app case
-    }
+  function openNative(url, fallback) {
+    var left = false, done = false;
+    var mark = function () { left = true; };
+    var onVis = function () { if (document.hidden) left = true; };
+    window.addEventListener('blur', mark); window.addEventListener('pagehide', mark); document.addEventListener('visibilitychange', onVis);
+    var clean = url.replace(/;S\.browser_fallback_url=[^;]*/i, '');
+    setTimeout(function () {
+      if (done) return; done = true;
+      window.removeEventListener('blur', mark); window.removeEventListener('pagehide', mark); document.removeEventListener('visibilitychange', onVis);
+      if (!left && !document.hidden && fallback) openWeb(fallback);
+    }, 1400);
+    window.location.href = clean;
+  }
+
+  /** Opens the URL: https → sized popup; intent: / custom scheme → native app with automatic web fallback. Call from a user gesture. */
+  function open(url, fallback) {
+    if (/^https?:/i.test(url)) openWeb(url);
+    else openNative(url, fallback || '');
   }
 
   /** Effective template of a preset for the current platform (shown in the dictionary management block). */

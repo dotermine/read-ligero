@@ -978,7 +978,7 @@
         var back = function () { if (!document.hidden) { try { localStorage.removeItem('rl_ext'); } catch (e) {} document.removeEventListener('visibilitychange', back); } };
         setTimeout(function () { document.addEventListener('visibilitychange', back); }, 600);   // page survived: marker not needed
       } catch (e) {}
-      ExtLinks.open(r.url);
+      ExtLinks.open(r.url, r.fallback);
     });
   }
 
@@ -1164,7 +1164,7 @@
     // localStorage (keyed by book ID, title kept in the record) on every page turn — synchronous, survives a hard kill.
     // PDF positions also carry `frac` (position inside the page), so scrolling within one page is persisted too.
     var key = p.location != null
-      ? 'p' + p.location + 'q' + Math.round((Number(p.frac) || 0) * 20)
+      ? 'p' + p.location + 'q' + Math.round((Number(p.frac) || 0) * 20) + 'x' + Math.round((Number(p.fx) || 0) * 20)
       : (p.tp != null ? 'p' + p.tp : 'pc' + Math.round((p.percentage || 0) * 200));
     if (state.openBookId && key !== state.lastLSKey) {
       state.lastLSKey = key;
