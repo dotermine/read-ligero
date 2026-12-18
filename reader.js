@@ -14,7 +14,7 @@ const Reader = (() => {
   // CMaps + standard fonts are shipped locally (and precached by the service worker) so every PDF renders offline
   const PDF_ASSETS = { cMapUrl: 'lib/cmaps/', cMapPacked: true, standardFontDataUrl: 'lib/standard_fonts/' };
 
-  let lpMs = 500, mode = 'scroll', cur = null, seq = 0, sel = null, timer = 0, pinchFocal = null, popupOn = false;
+  let lpMs = 500, edgePad = 12, padT = 0, mode = 'scroll', cur = null, seq = 0, sel = null, timer = 0, pinchFocal = null, popupOn = false;
   const cb = {}; // select / clear / blank callbacks
 
   const setLongPressDuration = ms => { lpMs = Math.max(200, Math.min(2000, Number(ms) || 500)); };
@@ -321,11 +321,26 @@ const Reader = (() => {
    * o.scroller(): scroll element panned when the page is dragged with the LEFT MOUSE BUTTON held down
    * (touch panning is native). A word is selected with a double click / long press (hold still, then drag to extend).
    */
+  /**
+   * touch-action is evaluated in SCREEN space, but the app is CSS-rotated in landscape mode: a swipe that is horizontal for the
+   * reader is vertical on the screen. So in rotated mode the swipe-owning (paged) roots allow pan-x, not pan-y — otherwise the
+   * browser grabs the gesture and cancels our pointer events (page turns stop working).
+   */
+  const rotated = () => { const r = document.documentElement.dataset.cssRotate; return r === '90' || r === '270'; };
+  const taFor = swipe => (swipe ? (rotated() ? 'pan-x' : 'pan-y') : 'pan-x pan-y');
+  const taFns = new Set();
+  try { new MutationObserver(() => taFns.forEach(f => f())).observe(document.documentElement, { attributes: true, attributeFilter: ['data-css-rotate'] }); } catch (e) {}
+  const trackTA = (el, swipe, signal) => {
+    const f = () => { try { el.style.touchAction = taFor(swipe); } catch (e) {} };
+    f(); taFns.add(f);
+    if (signal) signal.addEventListener('abort', () => taFns.delete(f), { once: true });
+  };
+
   function attach(root, o = {}) {
     const doc = root.ownerDocument, opt = { signal: o.signal };
     const framePos = () => { const fe = doc.defaultView && doc.defaultView.frameElement; return fe ? fe.getBoundingClientRect() : { left: 0, top: 0 }; };
     let g = null, taps = 0, lastT = 0, lx = 0, ly = 0, raf = 0, blankT = 0;
-    root.style.touchAction = o.onSwipe ? 'pan-y' : 'pan-x pan-y'; // scroll yes; browser pinch / double-tap zoom no (book zoom is handled by attachPinch)
+    trackTA(root, !!o.onSwipe, o.signal); // scroll yes; browser pinch / double-tap zoom no (book zoom is handled by attachPinch)
 
     const end = () => { if (g) { clearTimeout(g.timer); g = null; } };
     const begin = G => { // enter free-selection mode at the press point
@@ -635,7 +650,7 @@ const Reader = (() => {
     const build = async (at, frac, anchor, fx) => {
       const my = ++bgen;
       if (c.io) c.io.disconnect();
-      const nz = Display.get().bookZoom, nW = wrap.clientWidth, ncw = Math.max(200, Math.min(nW - 8, 900)) * nz;
+      const nz = Display.get().bookZoom, nW = wrap.clientWidth, ncw = Math.max(200, Math.min(nW - 2 * Math.max(4, edgePad), 900)) * nz;
       const h = (ncw * base.height) / base.width;
       const nu = document.createElement('div'); nu.className = 'pdf-inner';
       nu.style.cssText = 'position:absolute;left:0;top:0;visibility:hidden';
@@ -766,14 +781,15 @@ const Reader = (() => {
   /** CSS injected into every EPUB iframe: selection highlight + vocabulary marks. */
   const frameCss = () => {
     const v = k => getComputedStyle(document.documentElement).getPropertyValue(k).trim();
-    return `html{-webkit-touch-callout:none}body{-webkit-tap-highlight-color:transparent;font-family:${v('--font-family') || 'inherit'}}@media (pointer:coarse){html,body{-webkit-user-select:none;user-select:none}}html:not(.native-sel) ::selection{background:transparent}` +
+    return `html{-webkit-touch-callout:none}body{margin-left:0!important;margin-right:0!important;padding-left:${edgePad}px!important;padding-right:${edgePad}px!important;box-sizing:border-box!important}body{-webkit-tap-highlight-color:transparent;font-family:${v('--font-family') || 'inherit'}}@media (pointer:coarse){html,body{-webkit-user-select:none;user-select:none}}html:not(.native-sel) ::selection{background:transparent}` +
       `::highlight(reader-sel){background-color:${v('--sel') || 'rgba(26,115,232,.35)'}}` +
       `.rt-mark{border-radius:3px;position:relative}.rt-vocab{background:${v('--mk-vocab')}}.rt-look{background:${v('--mk-look')}}` +
       `.rt-vocab[data-tr]::before{content:attr(data-tr);position:absolute;left:50%;bottom:calc(100% - .18em);transform:translateX(-50%);font-size:${v('--gloss-size') || '.55em'};line-height:1;white-space:nowrap;color:${v('--mk-rt')};font-weight:600;pointer-events:none;max-width:12em;overflow:hidden;text-overflow:ellipsis}` +
       (document.documentElement.classList.contains('no-gloss') ? '.rt-vocab[data-tr]::before{display:none}' : '');
   };
 
-  async function openEPUB(buf, cfi, prog, c) {
+  async function openEPUB(buf, pr, prog, c) {
+    const cfi = (pr && pr.cfi) || undefined;
     if (!window.ePub) throw new Error('EPUB engine is not loaded.');
     if (!window.JSZip) throw new Error('JSZip is not loaded (needed by epub.js).');
 
@@ -788,6 +804,7 @@ const Reader = (() => {
     const touchEv = () => { userMoved = true; settling = false; };
     const emitProg = p => { if (!prog || cur !== c || (settling && !userMoved)) return; prog(p); };
 
+    $('epubWrap').dataset.flow = paged ? 'paged' : 'scrolled';
     const rend = c.rend = book.renderTo($('epubWrap'),
       paged
         ? { width: '100%', height: '100%', flow: 'paginated', spread: 'none' }
@@ -881,7 +898,19 @@ const Reader = (() => {
 
 
     /** Character-level CFI of the text at the top of the viewport (scrolled flow); more exact than the paragraph-level start CFI. */
+    /** Top of the anchor character's line relative to the container top (px): the exact offset to put back on restore. */
+    const rectTop = (rg, fr, cr) => {
+      try {
+        const r2 = rg.cloneRange(), n = r2.startContainer;
+        if (n.nodeType === 3) r2.setEnd(n, Math.min(n.length, r2.startOffset + 1));
+        const rc = r2.getClientRects()[0] || r2.getBoundingClientRect();
+        return Math.round((rc.top + fr.top - cr.top) * 10) / 10;
+      } catch (e) { return 0; }
+    };
+    const anchorTop = rectTop;
+    c._dy = null;
     c.exactCfi = () => {
+      c._dy = null;
       if (paged) return null;
       try {
         const cr = rend.manager.container.getBoundingClientRect();
@@ -894,18 +923,26 @@ const Reader = (() => {
           const xs = [12, Math.round(fr.width * 0.3), Math.round(fr.width * 0.55), Math.round(fr.width * 0.8)];
           for (const x of xs) {
             const rg = caretRange(ct.document, x, y) || caretRange(ct.document, x, Math.min(fr.height - 4, y + 28));
-            if (rg && rg.startContainer && rg.startContainer.nodeType === 3) return ct.cfiFromRange(rg);
+            if (rg && rg.startContainer && rg.startContainer.nodeType === 3) { c._dy = anchorTop(rg, fr, cr); return ct.cfiFromRange(rg); }
           }
         }
       } catch (e) {}
       return null;
     };
+    const cw0 = () => { try { return rend.manager.container.clientWidth; } catch (e) { return 0; } };
+    /** Position record: CFI + the pixel offset of its line, valid only for this container width and font size. */
+    const posOf = (fallbackCfi, pc) => {
+      const cf = c.exactCfi(), o = cf ? { cfi: cf, edy: c._dy, ew: cw0(), efs: c._fs || '' } : { cfi: fallbackCfi, edy: null, ew: null, efs: null };
+      if (pc != null && isFinite(pc)) o.percentage = pc;
+      return o;
+    };
     c.snap = () => {
-      if (settling && !userMoved && c.anchor) return { cfi: c.anchor };      // saved position not restored yet: never overwrite it
-      const l = rend.currentLocation && rend.currentLocation(); const s = l && l.start; const cf = c.exactCfi() || (s && s.cfi);
-      if (!cf) return null;
-      let pc; try { if (book.locations && book.locations.length()) pc = book.locations.percentageFromCfi(cf); } catch (e) {}
-      return pc != null && isFinite(pc) ? { cfi: cf, percentage: pc } : { cfi: cf };
+      if (settling && !userMoved && c.anchor) { const o = { cfi: c.anchor }; if (pr.edy != null) { o.edy = pr.edy; o.ew = pr.ew; o.efs = pr.efs; } return o; }   // saved position not restored yet: never overwrite it
+      const l = rend.currentLocation && rend.currentLocation(); const s = l && l.start;
+      const o = posOf(s && s.cfi);
+      if (!o.cfi) return null;
+      try { if (book.locations && book.locations.length()) o.percentage = book.locations.percentageFromCfi(o.cfi); } catch (e) {}
+      return o;
     };
     // Progress panel / bookmark support: locations (or percent) based page info + jumps
     c.pageInfo = () => {
@@ -978,7 +1015,7 @@ const Reader = (() => {
       st.id = 'rl-frame-css';
       st.textContent = frameCss();
       d.head.appendChild(st);
-      d.documentElement.style.touchAction = paged ? 'pan-y' : 'pan-x pan-y';
+      trackTA(d.documentElement, paged, c.ac.signal);
       st.textContent += 'img,svg,video,table{max-width:100%!important}img,svg{height:auto!important}';
       try { d.querySelectorAll('img').forEach(im => { im.loading = 'lazy'; im.decoding = 'async'; }); } catch (e) {}
       try { d.defaultView.getSelection().removeAllRanges(); } catch (e) {}
@@ -995,7 +1032,7 @@ const Reader = (() => {
         c.debounce('scroll', () => {
           const l = rend.currentLocation && rend.currentLocation(), s = l && l.start;
           const pc = s ? (book.locations && book.locations.length() ? book.locations.percentageFromCfi(s.cfi) : s.percentage || 0) : 0;
-          emitProg({ percentage: pc, cfi: c.exactCfi() || (s && s.cfi) });
+          emitProg(posOf(s && s.cfi, pc));
         }, 500);
       }, { passive: true, signal: c.ac.signal });
     });
@@ -1004,7 +1041,7 @@ const Reader = (() => {
       const s = l.start; if (!s) return; clearSel();
       c.debounce('reloc', () => {                      // coalesce bursts: exactCfi() forces layout
         const pc = book.locations && book.locations.length() ? book.locations.percentageFromCfi(s.cfi) : s.percentage || 0;
-        emitProg({ percentage: pc, cfi: c.exactCfi() || s.cfi });
+        emitProg(posOf(s.cfi, pc));
       }, 120);
     });
 
@@ -1016,14 +1053,30 @@ const Reader = (() => {
     const emitNow = () => {
       try {
         const l = rend.currentLocation && rend.currentLocation(), s = l && l.start;
-        if (s) emitProg({ percentage: (book.locations && book.locations.length() ? book.locations.percentageFromCfi(s.cfi) : s.percentage) || 0, cfi: c.exactCfi() || s.cfi });
+        if (s) emitProg(posOf(s.cfi, (book.locations && book.locations.length() ? book.locations.percentageFromCfi(s.cfi) : s.percentage) || 0));
       } catch (e) {}
     };
     if (settling && cfi) {
-      // Fonts / images finish loading after display(): re-anchor to the saved CFI until the layout is stable (never fights the user).
-      // only when the layout really drifted (cheap check) — a blind re-display re-renders whole chapters
-      const again = () => { if (settling && !userMoved) { let x = null; try { x = c.exactCfi(); } catch (e) {} if (x !== cfi) { try { Promise.resolve(rend.display(cfi)).catch(() => {}); } catch (e) {} } } };
-      c.later(again, 700);
+      // The saved line is put back at its exact pixel offset. Fonts / images that finish loading afterwards move text, so the
+      // correction is repeated (measure → scrollTop only: cheap, no re-render) until the layout is stable or the user moves.
+      const dy0 = !paged && pr.edy != null && isFinite(Number(pr.edy)) && Math.abs((Number(pr.ew) || 0) - cw0()) < 1 && (pr.efs || '') === (c._fs || '') ? Number(pr.edy) : 0;
+      const fixDy = () => {
+        if (paged || userMoved || cur !== c) return;
+        try {
+          const cont = rend.manager.container, cr = cont.getBoundingClientRect();
+          for (const ct of rend.getContents()) {
+            const rg = ct.range(cfi); if (!rg) continue;
+            const fe = ct.document.defaultView.frameElement; if (!fe) continue;
+            const d = rectTop(rg, fe.getBoundingClientRect(), cr) - dy0;
+            if (Math.abs(d) > 0.5) cont.scrollTop += d;
+            return;
+          }
+        } catch (e) {}
+      };
+      await new Promise(r => requestAnimationFrame(() => r()));
+      fixDy();
+      try { if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => c.later(fixDy, 30)); } catch (e) {}
+      c.later(fixDy, 250); c.later(fixDy, 700); c.later(fixDy, 1300);
       c.later(() => { settling = false; emitNow(); }, 1500);
     } else settling = false;
 
@@ -1059,50 +1112,115 @@ const Reader = (() => {
 
   /** Minimal, safe inline Markdown: **bold**, *italic*, __bold__, _italic_, `code`. Everything else is plain text. */
   function mdInline(s) {
-    let t = escHtml(s);
-    t = t.replace(/`([^`]+)`/g, '<code>$1</code>');
-    t = t.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>').replace(/__([^_]+)__/g, '<strong>$1</strong>');
-    t = t.replace(/(^|[^*])\*([^*\s][^*]*)\*/g, '$1<em>$2</em>').replace(/(^|[^_])_([^_\s][^_]*)_/g, '$1<em>$2</em>');
-    return t;
+    const codes = [];
+    let t = escHtml(s).replace(/`([^`]+)`/g, (m, c) => { codes.push('<code>' + c + '</code>'); return '\u0000' + (codes.length - 1) + '\u0000'; });
+    t = t.replace(/!\[([^\]]*)\]\(([^)\s]+)(?:\s+&quot;[^&]*&quot;)?\)/g, '$1');                                   // images: alt text only
+    t = t.replace(/\[([^\]]+)\]\(([^)\s]+)(?:\s+&quot;[^&]*&quot;)?\)/g, (m, a, u) =>
+      /^(https?:|mailto:|#)/i.test(u) ? '<a href="' + u + '" target="_blank" rel="noopener noreferrer">' + a + '</a>' : a);
+    t = t.replace(/&lt;(https?:\/\/[^\s&]+)&gt;/g, '<a href="$1" target="_blank" rel="noopener noreferrer">$1</a>');
+    t = t.replace(/\*\*\*([^*]+)\*\*\*/g, '<strong><em>$1</em></strong>')
+      .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>').replace(/__([^_]+)__/g, '<strong>$1</strong>');
+    t = t.replace(/(^|[^*])\*([^*\s][^*]*)\*/g, '$1<em>$2</em>').replace(/(^|\W)_([^_\s][^_]*)_(?=\W|$)/g, '$1<em>$2</em>');
+    t = t.replace(/~~([^~]+)~~/g, '<del>$1</del>');
+    t = t.replace(/ {2,}\n/g, '<br>').replace(/\n/g, ' ');
+    return t.replace(/\u0000(\d+)\u0000/g, (m, i) => codes[i]);
   }
 
-  /** Markdown → block elements. Headings become real H1–H6 so the table of contents can use them. */
+  /**
+   * Markdown → semantic HTML: H1–H6 (the table of contents uses them), paragraphs with hard breaks, nested ordered / unordered /
+   * task lists, block quotes (recursive), fenced + indented code, horizontal rules, pipe tables, links, bold / italic / code / strike.
+   * Everything is built with DOM APIs from escaped text — raw HTML in the source is shown as text, never executed.
+   */
   function renderMarkdown(box, text) {
     const lines = String(text || '').replace(/\r\n?/g, '\n').split('\n');
-    let para = [], code = null, inList = false;
-    const flush = () => {
-      if (!para.length) return;
-      const p = document.createElement('p'); p.innerHTML = mdInline(para.join(' ')); box.append(p); para = [];
-    };
-    const addList = s => {
-      flush();
-      if (!inList) { inList = true; }
-      const p = document.createElement('p'); p.className = 'md-li'; p.innerHTML = mdInline(s); box.append(p);
-    };
-    for (const raw of lines) {
-      const line = raw.replace(/\t/g, '    ');
-      const fence = /^\s*(```|~~~)/.exec(line);
-      if (fence) { flush(); if (code == null) { code = document.createElement('pre'); } else { box.append(code); code = null; } continue; }
-      if (code != null) { code.textContent += line + '\n'; continue; }
-      if (!line.trim()) { flush(); inList = false; continue; }
-      const h = /^\s*(#{1,6})\s+(.*?)\s*#*\s*$/.exec(line);
-      if (h) {
-        flush(); inList = false;
-        const el = document.createElement('h' + h[1].length); el.innerHTML = mdInline(h[2]); box.append(el); continue;
+    const el = (tag, html) => { const e = document.createElement(tag); if (html != null) e.innerHTML = html; return e; };
+    const isSep = l => /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(l) && l.indexOf('-') > -1;
+    const cells = l => l.trim().replace(/^\||\|$/g, '').split('|').map(x => x.trim());
+    const itemRe = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/;
+    let para = [], i = 0;
+    const flush = () => { if (para.length) { box.append(el('p', mdInline(para.join('\n')))); para = []; } };
+
+    while (i < lines.length) {
+      const raw = lines[i], line = raw.replace(/\t/g, '    ');
+      // fenced code
+      const fence = /^\s*(```|~~~)\s*([\w+#.-]*)/.exec(line);
+      if (fence) {
+        flush();
+        const pre = el('pre'), code = el('code'); if (fence[2]) code.className = 'language-' + fence[2];
+        const buf = []; i++;
+        while (i < lines.length && !/^\s*(```|~~~)\s*$/.test(lines[i])) buf.push(lines[i++]);
+        i++; code.textContent = buf.join('\n'); pre.append(code); box.append(pre); continue;
       }
-      // Setext headings (=== / ---) only when they directly follow a paragraph line
-      if (/^\s*(=+|-{3,})\s*$/.test(line) && para.length && /^\s*=+\s*$/.test(line)) {
-        const t = para.join(' '); para = []; const el = document.createElement('h1'); el.innerHTML = mdInline(t); box.append(el); continue;
+      if (!line.trim()) { flush(); i++; continue; }
+      // ATX heading
+      const h = /^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$/.exec(line);
+      if (h) { flush(); box.append(el('h' + h[1].length, mdInline(h[2]))); i++; continue; }
+      // setext heading
+      if (para.length && (/^\s*=+\s*$/.test(line) || /^\s*-{2,}\s*$/.test(line))) {
+        const lvl = /^\s*=/.test(line) ? 1 : 2; const t = para.join(' '); para = [];
+        box.append(el('h' + lvl, mdInline(t))); i++; continue;
       }
-      const li = /^\s*(?:[-*+]|\d+[.)])\s+(.*)$/.exec(line);
-      if (li) { addList(li[1]); continue; }
-      if (/^\s*>\s?/.test(line)) { flush(); inList = false; const p = document.createElement('blockquote'); p.innerHTML = mdInline(line.replace(/^\s*>\s?/, '')); box.append(p); continue; }
-      if (/^\s*([-*_])(?:\s*\1){2,}\s*$/.test(line)) { flush(); inList = false; continue; }
-      inList = false;
-      para.push(line.trim());
+      // horizontal rule
+      if (/^\s*([-*_])(?:\s*\1){2,}\s*$/.test(line)) { flush(); box.append(el('hr')); i++; continue; }
+      // block quote (recursive)
+      if (/^\s*>/.test(line)) {
+        flush(); const q = [];
+        while (i < lines.length && /^\s*>/.test(lines[i])) q.push(lines[i++].replace(/^\s*>\s?/, ''));
+        const bq = el('blockquote'); renderMarkdown(bq, q.join('\n')); box.append(bq); continue;
+      }
+      // table
+      if (line.indexOf('|') > -1 && i + 1 < lines.length && isSep(lines[i + 1])) {
+        flush();
+        const tbl = el('table'), head = cells(line), al = cells(lines[i + 1]).map(c => (/^:-+:$/.test(c) ? 'center' : /-:$/.test(c) ? 'right' : ''));
+        const tr0 = el('tr'); head.forEach((c, k) => { const th = el('th', mdInline(c)); if (al[k]) th.style.textAlign = al[k]; tr0.append(th); });
+        const thead = el('thead'); thead.append(tr0); tbl.append(thead);
+        const tb = el('tbody'); i += 2;
+        while (i < lines.length && lines[i].trim() && lines[i].indexOf('|') > -1) {
+          const tr = el('tr'); cells(lines[i]).forEach((c, k) => { const td = el('td', mdInline(c)); if (al[k]) td.style.textAlign = al[k]; tr.append(td); }); tb.append(tr); i++;
+        }
+        tbl.append(tb); box.append(tbl); continue;
+      }
+      // lists (nested by indentation)
+      if (itemRe.test(line)) {
+        flush();
+        const stack = [];                                   // { indent, list, last }
+        while (i < lines.length) {
+          const l = lines[i].replace(/\t/g, '    '), m = itemRe.exec(l);
+          if (!m) {
+            if (l.trim() && /^\s{2,}\S/.test(l) && stack.length && stack[stack.length - 1].last) {   // lazy continuation of the item above
+              const top = stack[stack.length - 1]; top.last.innerHTML += ' ' + mdInline(l.trim()); i++; continue;
+            }
+            if (!l.trim() && i + 1 < lines.length && itemRe.test(lines[i + 1].replace(/\t/g, '    '))) { i++; continue; }   // loose list: blank line between items
+            break;
+          }
+          const indent = m[1].length, ordered = /\d/.test(m[2]);
+          while (stack.length && indent < stack[stack.length - 1].indent) stack.pop();
+          let top = stack[stack.length - 1];
+          if (!top || indent > top.indent || top.ordered !== ordered) {
+            if (top && indent <= top.indent) { stack.pop(); top = stack[stack.length - 1]; }
+            const list = el(ordered ? 'ol' : 'ul');
+            if (ordered) { const n = parseInt(m[2], 10); if (n > 1 && !stack.length) list.start = n; }
+            if (top && top.last) top.last.append(list); else box.append(list);
+            top = { indent, list, last: null, ordered }; stack.push(top);
+          }
+          const li = el('li'); let body = m[3];
+          const task = /^\[([ xX])\]\s+(.*)$/.exec(body);
+          if (task) { li.className = 'md-task'; li.innerHTML = '<span class="md-box">' + (task[1] === ' ' ? '☐' : '☑') + '</span> ' + mdInline(task[2]); }
+          else li.innerHTML = mdInline(body);
+          top.list.append(li); top.last = li; i++;
+        }
+        continue;
+      }
+      // indented code block (4 spaces) when not continuing a paragraph
+      if (!para.length && /^ {4,}\S/.test(line)) {
+        const buf = [];
+        while (i < lines.length && (/^ {4,}/.test(lines[i].replace(/\t/g, '    ')) || !lines[i].trim())) buf.push(lines[i++].replace(/\t/g, '    ').replace(/^ {4}/, ''));
+        while (buf.length && !buf[buf.length - 1].trim()) buf.pop();
+        const pre = el('pre'), code = el('code'); code.textContent = buf.join('\n'); pre.append(code); box.append(pre); continue;
+      }
+      para.push(line.replace(/^\s+/, '')); i++;
     }
     flush();
-    if (code != null) box.append(code);
     if (!box.children.length) { const p = document.createElement('p'); p.textContent = String(text || '').trim(); box.append(p); }
   }
 
@@ -1252,6 +1370,23 @@ const Reader = (() => {
   }
 
   // ===================== Live style updates (settings changed while a book is open) =====================
+  /**
+   * Horizontal edge margin (px) for every format: text / Markdown via --edge-pad, EPUB frames via injected CSS, PDF as the
+   * page-width margin. The re-layout is debounced; text keeps its reading line.
+   */
+  function setEdgePad(px) {
+    edgePad = Math.max(0, Math.min(64, Math.round(Number(px)) || 0));
+    if (cur && !cur.pdf && !cur.rend && cur.preview) { try { cur.preview(); } catch (e) {} }   // text: remember the reading line first
+    document.documentElement.style.setProperty('--edge-pad', edgePad + 'px');
+    if (!cur) return;
+    clearTimeout(padT);
+    padT = setTimeout(() => {
+      if (!cur) return;
+      if (cur.rend) updateStyles();
+      else if (cur.commit) { try { cur.commit(); } catch (e) {} }
+    }, 120);
+  }
+
   /** Re-injects the mark / gloss CSS into every EPUB frame and re-applies typography (font size, spacing, alignment). */
   function updateStyles() {
     if (!cur) return;
@@ -1375,7 +1510,7 @@ const Reader = (() => {
         c.ro.observe(stage);
       }
       if (book.format === 'pdf') await openPDF(buf, pr, prog, c);
-      else if (book.format === 'epub') await openEPUB(buf, pr.cfi, prog, c);
+      else if (book.format === 'epub') await openEPUB(buf, pr, prog, c);
       else if (book.format === 'docx') await openDOCX(buf, pr, prog, c);
       else await openText(buf, book.format, pr, prog, c);
       if (cur !== c) return;
@@ -1460,7 +1595,7 @@ const Reader = (() => {
   }
 
   return {
-    open, close, generateCoverForBook, setLongPressDuration, setReadingMode, setLanguage, resetSelection,
+    open, close, generateCoverForBook, setLongPressDuration, setReadingMode, setLanguage, resetSelection, setEdgePad,
     setMarks, refreshMarks, markKey, updateStyles, applyDisplay, snapshot,
     toc, pageInfo: () => (cur && cur.pageInfo ? cur.pageInfo() : null),
     goToPage: n => { if (cur && cur.goToPage) cur.goToPage(n); },

@@ -80,7 +80,7 @@
       longPressMs: 500,
       glossOn: true, glossSize: 55, glossColor: 'amber', lookColor: 'blue', vocabColor: 'amber',
       newPerSession: 10, studyLang: '', nativeLang: '',
-      tapZone: 'center', tapZoneSize: 30, orientMode: null
+      tapZone: 'center', tapZoneSize: 25, edgePad: 12, orientMode: null
     },
     openBookId: null,
     openBookTitle: '',
@@ -144,6 +144,7 @@
     bindWordModal();
     bindLangModal();
     bindDictSheet();
+    bindWebSheet();
     bindOffline();
     bindDictionaryView();
     bindSettingsEvents();
@@ -168,7 +169,7 @@
       ['wordSortKey', 'createdAt'], ['wordSortDir', -1],
       ['glossOn', true], ['glossSize', 55], ['glossColor', 'amber'], ['lookColor', 'blue'], ['vocabColor', 'amber'],
       ['newPerSession', 10], ['studyLang', ''], ['nativeLang', ''],
-      ['tapZone', 'center'], ['tapZoneSize', 30], ['quizModes', ['flash']], ['orientMode', null],
+      ['tapZone', 'center'], ['tapZoneSize', 25], ['edgePad', 12], ['quizModes', ['flash']], ['orientMode', null],
       ['lastBookId', null]
     ];
 
@@ -194,7 +195,8 @@
       state.settings.nativeLang = String(s.nativeLang || '') || state.settings.lang;     // default: the interface language
       if (!s.nativeLang) setSetting('nativeLang', state.settings.nativeLang);
       state.settings.tapZone = ['center', 'topbot', 'sides'].indexOf(s.tapZone) > -1 ? s.tapZone : 'center';
-      state.settings.tapZoneSize = clampNum(s.tapZoneSize, 10, 60, 30);
+      state.settings.tapZoneSize = snapZone(s.tapZoneSize);
+      state.settings.edgePad = clampNum(s.edgePad, 0, 48, 12);
       state.settings.orientMode = ['auto', 'portrait', 'landscape', 'lock'].indexOf(s.orientMode) > -1 ? s.orientMode : null;
       state.quizModes = cleanModes(s.quizModes);
       state.lastBookId = s.lastBookId ? Number(s.lastBookId) : null;
@@ -221,6 +223,7 @@
       updateWordSortUI();
       renderSides();
       renderModes();
+      try { Reader.setEdgePad(state.settings.edgePad); } catch (e) {}
       return Display.load().then(function () {
         var o = Display.get().orientation;
         if (!state.settings.orientMode) {              // first run of this version: mirror what the user already had
@@ -339,6 +342,7 @@
     // 1. modals and bottom sheets
     if (vis('wordModal')) { window.__closeWordModal(); return true; }
     if (vis('langModal')) { window.__closeLangModal(); return true; }
+    if (vis('webSheet')) { closeWebSheet(); return true; }
     if (vis('dictSheet')) { closeDictSheet(); return true; }
     if (vis('tocSheet')) { closeTocSheet(); return true; }
     // 2. reader panels, selection popup, dropdowns
@@ -368,7 +372,7 @@
     var n = 0;
     if (state.tab !== 'library') n++;
     var qh = $('quizHome'); if (state.srs && qh && qh.hidden) n++;
-    ['wordModal', 'langModal', 'dictSheet', 'tocSheet', 'bookMenu'].forEach(function (id) { if (vis(id)) n++; });
+    ['wordModal', 'langModal', 'webSheet', 'dictSheet', 'tocSheet', 'bookMenu'].forEach(function (id) { if (vis(id)) n++; });
     var sp = $('settingsPop'), bp = $('bottomProg');
     if ((sp && sp.classList.contains('open')) || (bp && bp.classList.contains('open'))) n++;
     if (document.querySelector('.dd-menu.open, .colorsel-list:not([hidden]), .lang-picker-menu:not([hidden])')) n++;
@@ -971,6 +975,8 @@
       });
       if (r.error === 'unsupported') { UI.toast(I18N.t('platformUnsupported'), 'warn'); return; }
       if (r.error) { UI.toast(I18N.t('notConfigured'), 'warn'); return; }
+      // Online (https) lookups open in a bottom sheet over the reader: the book stays visible and nothing is navigated away.
+      if (/^https?:/i.test(r.url)) { openWebSheet(r.url, sel.text); return; }
       // The reader may be killed while the other app is in front: save the position now and leave a resume marker.
       flushProgress();
       try {
@@ -978,7 +984,59 @@
         var back = function () { if (!document.hidden) { try { localStorage.removeItem('rl_ext'); } catch (e) {} document.removeEventListener('visibilitychange', back); } };
         setTimeout(function () { document.addEventListener('visibilitychange', back); }, 600);   // page survived: marker not needed
       } catch (e) {}
-      ExtLinks.open(r.url, r.fallback);
+      if (r.copy) {                                           // Google Translate ignores the text of an app link: the word is also on the clipboard
+        try { UI.toast(T('wordCopiedHint', 'Word copied — paste it in the app if the field is empty.'), 'info', 3500); } catch (e) {}
+      }
+      ExtLinks.open(r.url, r.fallback, r.copy);
+    });
+  }
+
+  // ===================== ONLINE LOOKUP BOTTOM SHEET =====================
+  function openWebSheet(url, word) {
+    var sh = $('webSheet'); if (!sh) { ExtLinks.open(url); return; }
+    state.sheetOpenedAt = Date.now();
+    document.querySelectorAll('.toast').forEach(function (t) { t.remove(); });
+    var host = ''; try { host = new URL(url).hostname.replace(/^www\./, ''); } catch (e) {}
+    $('wsTitle').textContent = (word ? word + ' · ' : '') + host;
+    $('wsOpen').href = url;
+    var f = $('wsFrame'); f.src = url;
+    $('wsPanel').style.transform = '';
+    sh.hidden = false;
+    try { $('wsPanel').focus({ preventScroll: true }); } catch (e) {}
+  }
+
+  function closeWebSheet() {
+    var sh = $('webSheet'); if (!sh || sh.hidden) return;
+    sh.hidden = true;
+    var f = $('wsFrame'); if (f) f.src = 'about:blank';          // frees the page and stops audio / network
+    $('wsPanel').style.transform = '';
+  }
+
+  function bindWebSheet() {
+    var sh = $('webSheet'); if (!sh) return;
+    $('wsBackdrop').addEventListener('click', function () { if (Date.now() - state.sheetOpenedAt > 500) closeWebSheet(); });
+    $('wsClose').addEventListener('click', closeWebSheet);
+    $('wsNoteBtn').addEventListener('click', function () { var u = $('wsOpen').href; if (u && u !== 'about:blank') ExtLinks.open(u); });
+    document.addEventListener('keydown', function (e) { if (e.key === 'Escape' && !sh.hidden) closeWebSheet(); });
+    // drag the handle / header down to dismiss (the panel follows the finger)
+    var panel = $('wsPanel'), y0 = null, last = 0, lastT = 0, v = 0;
+    ['wsGrab', 'wsHead'].forEach(function (id) {
+      var g = $(id);
+      g.addEventListener('pointerdown', function (e) {
+        if (e.target.closest && e.target.closest('a,button')) return;
+        y0 = e.clientY; last = y0; lastT = Date.now(); v = 0; panel.classList.add('dragging'); try { g.setPointerCapture(e.pointerId); } catch (x) {}
+      });
+      g.addEventListener('pointermove', function (e) {
+        if (y0 == null) return;
+        var now = Date.now(); v = (e.clientY - last) / Math.max(1, now - lastT); last = e.clientY; lastT = now;
+        panel.style.transform = 'translateY(' + Math.max(0, e.clientY - y0) + 'px)';
+      });
+      var up = function (e) {
+        if (y0 == null) return;
+        var dy = e.clientY - y0; y0 = null; panel.classList.remove('dragging');
+        if (dy > 90 || v > 0.6) closeWebSheet(); else panel.style.transform = '';
+      };
+      g.addEventListener('pointerup', up); g.addEventListener('pointercancel', up);
     });
   }
 
@@ -1418,7 +1476,7 @@
     // Берём реальные размеры повёрнутого приложения (body), а не портретного окна браузера
     var W = document.body.clientWidth || window.innerWidth;
     var H = document.body.clientHeight || window.innerHeight;
-    var s = Math.min(60, Math.max(10, Number(state.settings.tapZoneSize) || 30)) / 100;
+    var s = snapZone(state.settings.tapZoneSize) / 100;
     var z = state.settings.tapZone || 'center';
     if (z === 'topbot') return [{ left: 0, top: 0, width: W, height: H * s }, { left: 0, top: H * (1 - s), width: W, height: H * s }];
     if (z === 'sides') return [{ left: 0, top: 0, width: W * s, height: H }, { left: W * (1 - s), top: 0, width: W * s, height: H }];
@@ -1489,9 +1547,46 @@
         }
       });
     }
-    var zs = $('zoneSize'), zv = $('zoneSizeVal');
-    if (zs) zs.value = state.settings.tapZoneSize;
-    if (zv) zv.textContent = state.settings.tapZoneSize + '%';
+    syncEdgeZone();
+  }
+
+  /** Edge margin sliders + tap-zone dropdowns (reader popover AND Settings tab) always show the same values. */
+  function syncEdgeZone() {
+    [['edgePad', 'edgePadVal'], ['edgePadSet', 'edgePadSetVal']].forEach(function (p) {
+      var el = $(p[0]), v = $(p[1]);
+      if (el) el.value = state.settings.edgePad;
+      if (v) v.textContent = state.settings.edgePad;
+    });
+    ['zoneSize', 'zoneSizeSet'].forEach(function (id) {
+      var el = $(id); if (!el) return;
+      if (!el.options.length) for (var v = 10; v <= 50; v += 5) el.add(new Option(v + '%', String(v)));
+      el.value = String(snapZone(state.settings.tapZoneSize));
+    });
+  }
+
+  function setEdgeValue(v, persist) {
+    state.settings.edgePad = clampNum(v, 0, 48, 12);
+    try { Reader.setEdgePad(state.settings.edgePad); } catch (e) {}
+    syncEdgeZone();
+    if (persist) setSetting('edgePad', state.settings.edgePad);
+  }
+
+  function bindEdgeZone() {
+    syncEdgeZone();
+    ['edgePad', 'edgePadSet'].forEach(function (id) {
+      var el = $(id); if (!el) return;
+      el.addEventListener('input', function () { setEdgeValue(Number(el.value), false); }, { passive: true });
+      el.addEventListener('change', function () { setEdgeValue(Number(el.value), true); });
+    });
+    ['zoneSize', 'zoneSizeSet'].forEach(function (id) {
+      var el = $(id); if (!el) return;
+      el.addEventListener('change', function () {
+        state.settings.tapZoneSize = snapZone(el.value);
+        setSetting('tapZoneSize', state.settings.tapZoneSize);
+        syncEdgeZone();
+        if (state.openBookId) showTapHint();
+      });
+    });
   }
 
 
@@ -1561,17 +1656,7 @@
       applyFontSettings();
     });
 
-    var zs = $('zoneSize');
-    if (zs) {
-      zs.addEventListener('input', function () {
-        state.settings.tapZoneSize = Number(this.value);
-        $('zoneSizeVal').textContent = this.value + '%';
-      });
-      zs.addEventListener('change', function () {
-        setSetting('tapZoneSize', Number(this.value));
-        if (state.openBookId) showTapHint();
-      });
-    }
+    bindEdgeZone();
     updateTapZoneUI();
     updateOrientUI();
 
@@ -1971,7 +2056,9 @@ function bindSettingsEvents() {
         glossColor: 'amber',
         lookColor: 'blue',
         vocabColor: 'amber',
-        orientMode: 'auto'
+        orientMode: 'auto',
+        edgePad: 12,
+        tapZoneSize: 25
       };
 
       return Promise.all(Object.keys(defaults).map(function (k) {
@@ -1984,6 +2071,7 @@ function bindSettingsEvents() {
         applyMarkStyles();
         applyReadingMode();
         Reader.setLongPressDuration(state.settings.longPressMs);
+        try { Reader.setEdgePad(12); } catch (e) {}
         Display.set({ orientation: 0, bookZoom: 1, bookLocked: false }, { force: true, persist: true });
         applyOrientMode('auto', false);
         renderSettingsControls();
@@ -2070,6 +2158,8 @@ function bindSettingsEvents() {
   }
 
   // ===================== SETTINGS: vocabulary highlighting, steppers, switches, display, backup =====================
+  /** Tap-zone size presets: 10 % … 50 % in steps of 5 (default 25 %). */
+  function snapZone(v) { var n = Number(v); if (!isFinite(n)) return 25; return Math.min(50, Math.max(10, Math.round(n / 5) * 5)); }
   function clampNum(v, lo, hi, def) { var n = Number(v); return isFinite(n) ? Math.min(hi, Math.max(lo, n)) : def; }
   function paletteHas(list, id) { return list.some(function (c) { return c.id === id; }); }
   function paletteGet(list, id) { return list.filter(function (c) { return c.id === id; })[0] || list[0]; }
@@ -3268,7 +3358,7 @@ function bindSettingsEvents() {
       res.innerHTML = (ok ? '' : '<div class="fc-typed">' + esc(typed.trim() || '—') + '</div>') +
         '<div class="fc-correct">' + esc(expected) + '</div>';
       res.classList.add(ok ? 'ok' : 'bad');
-      $('fcFace').innerHTML = faceHtml(w, state.cardFront);
+      $('fcFace').innerHTML = faceHtml(w, state.cardBack);   // every field enabled in "Card sides" (back), exactly like a flipped flashcard
       showRatings(acts, w, rateCurrent, ok ? 3 : 1);
       try { acts.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); } catch (e) {}
     }

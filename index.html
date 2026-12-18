@@ -132,7 +132,8 @@
          ONE horizontal row on every screen width: groups + both sliders side by side (never wrapping into a second
          row; on very narrow viewports the single row scrolls horizontally). -->
     <div id="settingsPop" class="settings-pop" role="region" aria-label="Book display settings">
-      <div class="sp-row sp-single">
+      <div class="sp-row sp-single sp-grid">
+        <div class="sp-row1">
         <!-- Левая группа: настройки текста -->
         <div class="sp-grp sp-grp-text">
           <div class="dd-wrap">
@@ -252,16 +253,23 @@
           </button>
         </div>
 
-        <!-- Слайдеры (масштаб книги / размер активной зоны) — в той же единственной строке -->
-        <div class="sp-slider">
+        </div>
+        <!-- Row 2: book zoom · edge margin · tap-zone size -->
+        <div class="sp-row2">
+          <div class="sp-slider">
           <svg class="qicon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="11" y1="8" x2="11" y2="14"/><line x1="8" y1="11" x2="14" y2="11"/></svg>
           <input type="range" data-disp="bookZoom" min="0.5" max="4" step="0.01" aria-label="Book zoom">
           <span class="qval" data-disp-val="bookZoom">100%</span>
         </div>
-        <div class="sp-slider">
-          <svg class="qicon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="3"/></svg>
-          <input type="range" id="zoneSize" min="10" max="60" step="5" aria-label="Active tap-zone size">
-          <span class="qval" id="zoneSizeVal">30%</span>
+          <div class="sp-slider sp-edge">
+            <svg class="qicon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16"/></svg>
+            <input type="range" id="edgePad" min="0" max="48" step="2" aria-label="Edge margin" title="Edge margin">
+            <span class="qval" id="edgePadVal">12</span>
+          </div>
+          <label class="sp-zone" title="Active tap-zone size">
+            <svg class="qicon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6" fill="currentColor" fill-opacity=".3"/></svg>
+            <select id="zoneSize" class="sp-select" aria-label="Active tap-zone size"></select>
+          </label>
         </div>
       </div>
     </div>
@@ -510,6 +518,13 @@
           <button type="button" class="chip" data-disp-reset="bookZoom" aria-label="Reset zoom">↺</button>
         </div>
       </div>
+      <div class="set-row">
+        <span data-xt="edgeMargin">Edge margin</span>
+        <div class="set-slider">
+          <input type="range" id="edgePadSet" min="0" max="48" step="2" aria-label="Edge margin">
+          <span class="qval" id="edgePadSetVal">12</span>
+        </div>
+      </div>
     </div>
 
     <button type="button" class="set-nav" data-sub="subStyle" aria-expanded="false">
@@ -563,6 +578,11 @@
     <div class="set-row set-row-2">
       <div class="set-row-text"><span data-xt="holdTime">Word selection hold time</span><small class="set-sub-hint" data-xt="holdTimeHint">How long to press a word before it is selected.</small></div>
       <div class="stepper" data-stepper="longPressMs" role="group" aria-label="Word selection hold time"><button type="button" data-step="-1" aria-label="Decrease">−</button><output class="stepper-val"></output><button type="button" data-step="1" aria-label="Increase">+</button></div>
+    </div>
+
+    <div class="set-row">
+      <span data-xt="zoneSizeLbl">Active tap-zone size</span>
+      <select id="zoneSizeSet" class="inp set-inline-select" aria-label="Active tap-zone size"></select>
     </div>
   </div>
 
@@ -717,6 +737,23 @@
     </div>
     <div id="dsBody" class="ds-body"></div>
     <div class="sheet-actions"><button type="button" id="dsAdd" class="btn accent" data-i18n="addToVocab">Add to vocabulary</button></div>
+  </div>
+</div>
+
+<!-- ===================== ONLINE LOOKUP BOTTOM SHEET (web dictionary / translator over the reader) ===================== -->
+<div id="webSheet" class="sheet web-sheet" hidden role="dialog" aria-modal="true" aria-labelledby="wsTitle">
+  <div class="sheet-backdrop" id="wsBackdrop"></div>
+  <div class="sheet-panel web-panel" id="wsPanel" tabindex="-1">
+    <div class="sheet-grab" id="wsGrab" aria-hidden="true"></div>
+    <div class="ws-head" id="wsHead">
+      <div class="ws-title" id="wsTitle"></div>
+      <a class="tbtn" id="wsOpen" href="about:blank" target="_blank" rel="noopener noreferrer" aria-label="Open in browser" title="Open in browser"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><path d="M15 3h6v6"/><path d="M10 14 21 3"/></svg></a>
+      <button type="button" class="tbtn" id="wsClose" aria-label="Close"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+    </div>
+    <div class="ws-body">
+      <iframe id="wsFrame" title="Online lookup" referrerpolicy="no-referrer" sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox"></iframe>
+      <div class="ws-note" id="wsNote"><span data-xt="wsBlank">Blank page? This site may not allow embedding.</span> <button type="button" class="chip sm" id="wsNoteBtn" data-xt="wsOpenBrowser">Open in browser</button></div>
+    </div>
   </div>
 </div>
 

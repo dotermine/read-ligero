@@ -60,7 +60,7 @@
     // --- native apps (Android intent with scheme + action + package; installed app opens directly,
     //     the web page is only the not-installed fallback) ---
     { id: 'yandex-app',   group: 'app', label: 'Yandex Translate',      urls: { android: androidApp('ru.yandex.translate', Y), web: Y }, web: Y },
-    { id: 'google-app',   group: 'app', label: 'Google Translate',      urls: { android: androidApp('com.google.android.apps.translate', G), web: G }, web: G },
+    { id: 'google-app',   group: 'app', label: 'Google Translate', copyWord: true, urls: { android: androidApp('com.google.android.apps.translate', G), web: G }, web: G },
     { id: 'deepl-app',    group: 'app', label: 'DeepL',                 urls: { android: androidApp('com.deepl.mobiletranslator', D), web: D }, web: D },
     { id: 'reverso-app',  group: 'app', label: 'Reverso Context',       urls: { android: androidApp('com.softissimo.reverso.context', R), web: R }, web: R },
     { id: 'microsoft-app', group: 'app', label: 'Microsoft Translator', urls: { android: androidApp('com.microsoft.translator', M), web: M }, web: M },
@@ -132,7 +132,7 @@
     var list = kind === 'translator' ? TRANSLATORS : DICTIONARIES;
     if (typeof cfg === 'string') cfg = { preset: 'custom', custom: cfg };
     if (!cfg) return { error: 'notConfigured' };
-    var tpl, fb = '';
+    var tpl, fb = '', copy = '';
     var custom = typeof cfg.custom === 'string' ? cfg.custom.trim() : '';
     var forceWeb = !!(ctx && ctx.web);
     if (custom) {
@@ -146,6 +146,7 @@
       // intent:// only works on Android; an online request (or a non-Android device) always uses the https:// page
       if (tpl && /^intent:/i.test(tpl) && (forceWeb || pf !== 'android')) tpl = p.urls.web || tpl;
       fb = p.web || p.urls.web || '';
+      if (p.copyWord && /^intent:/i.test(tpl)) copy = String(ctx.word || '');
     } else {
       return { error: 'notConfigured' };
     }
@@ -161,7 +162,7 @@
     }
     // Android intent: the browser fallback URL must be percent-encoded as a whole, after substitution
     var out = fill(tpl.replace('{@web}', fb ? encodeURIComponent(fill(fb)) : ''));
-    return { url: out, fallback: fb ? fill(fb) : '' };
+    return { url: out, fallback: fb ? fill(fb) : '', copy: copy };
   }
 
   var popupWin = null;
@@ -204,7 +205,8 @@
   }
 
   /** Opens the URL: https → sized popup; intent: / custom scheme → native app with automatic web fallback. Call from a user gesture. */
-  function open(url, fallback) {
+  function open(url, fallback, copy) {
+    if (copy) { try { navigator.clipboard.writeText(copy).catch(function () {}); } catch (e) {} }   // user gesture is still active here
     if (/^https?:/i.test(url)) openWeb(url);
     else openNative(url, fallback || '');
   }
